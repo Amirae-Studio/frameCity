@@ -24,6 +24,10 @@
   --accent: #e5b229;
   --accent-rgb: 229, 178, 41;
   --accent-text: #e5b229;
+  /* Derived from the live accent (theme control pushes --accent / --accent-rgb) */
+  --accent-strong: var(--accent);
+  --accent-soft: rgba(var(--accent-rgb), 0.14);
+  --panel-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
 
   /* rgb of the ink token, for inline rgba() borders/overlays */
   --ink-rgb: 242, 239, 233;
@@ -63,7 +67,39 @@
   /* Invert the white line-art logos so they read on light surfaces. */
   --logo-filter: invert(1) brightness(0.82) contrast(1.05);
 
+  --accent-text: #9a7310;
+  --panel-shadow: 0 12px 40px rgba(28, 24, 19, 0.12), 0 1px 3px rgba(28, 24, 19, 0.06);
+
   color-scheme: light;
+}
+
+/* Shared building blocks for the Studio / Explore World. Kept in the
+   components layer so Tailwind utilities can still override them. */
+@layer components {
+  /* Primary call-to-action: solid accent */
+  .btn-primary {
+    background: var(--accent-strong);
+    color: #000000;
+    font-weight: 500;
+    transition: filter 0.2s ease, transform 0.2s ease;
+  }
+  .btn-primary:hover:not(:disabled) {
+    filter: brightness(1.08);
+  }
+
+  /* Selected option in a segmented control / option card */
+  .seg-on {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    box-shadow: inset 0 0 0 1px rgba(var(--accent-rgb), 0.45);
+  }
+
+  /* Floating panels and controls over the map / 3D view */
+  .float-panel {
+    background: var(--color-panel);
+    border: 1px solid rgba(var(--ink-rgb), 0.1);
+    box-shadow: var(--panel-shadow);
+  }
 }
 
 * {
