@@ -5,7 +5,7 @@
 // point (x, y) at height h becomes (x, h, -y).
 
 import * as THREE from "three";
-import { mergeGeometries, mergeVertices } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import { mergeGeometries, mergeVertices, toCreasedNormals } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import type { ModelFile } from "@/app/studio/actions";
 import {
   bounds,
@@ -15,6 +15,7 @@ import {
   insideFrame,
   isConvex,
   mulberry32,
+  orient,
   pointInRing,
   shapePolygon,
   signedArea,
@@ -25,7 +26,10 @@ import type { Area, OsmBuilding, OsmData, Roof, RoofShape } from "./osm";
 import type { HeightSampler } from "./elevation";
 import type { MeshBuilding } from "./lod2";
 import type { TreeTemplate } from "./trees";
-import { intersection, type Pair } from "polygon-clipping";
+import { ROAD_KINDS, roadPartKey } from "./roads";
+import polygonClipping, { type Pair } from "polygon-clipping";
+const { intersection } = polygonClipping;
+import * as ClipperLib from "clipper-lib";
 
 export type ExploreLayer =
   | "terrain"
@@ -48,8 +52,9 @@ export const LAYER_LABELS: Record<ExploreLayer, string> = {
 
 export type LayerSummary = { key: ExploreLayer; label: string; count: number; detail: string };
 
-/** Target print width the min-feature sizes are tuned for. */
-export const PRINT_MM = 200;
+// Target print width the min-feature sizes are tuned for (see printSize.ts).
+export { PRINT_MM, TREE_PRINT_MM } from "./printSize";
+import { PRINT_MM, TREE_PRINT_MM } from "./printSize";
 
 const isMainBuilding = (b: OsmBuilding) => b.main ?? (b.height >= 30 || b.footprint >= 4000);
 
@@ -64,7 +69,74 @@ const MIN_WATER_BUILDING_MM = 10;
  * structures out on the water. Parts of one landmark stay or go together,
  * judged by the whole building, so a spire never loses its small pieces.
  */
+/**
+ * Pieces that stand on or inside one another — a tower's stacked sections, a
+ * spire on its base, tile buildings split by height — are one building. They
+ * get one group, so they sit on the same ground, scale together, land in the
+ * same layer and are picked as one in the Studio's building editor.
+ * Neighbours that only share a wall stay separate.
+ */
+export function clusterStacks(list: OsmBuilding[]): OsmBuilding[] {
+  const n = list.length;
+  const parent = Array.from({ length: n }, (_, i) => i);
+  const find = (i: number) => {
+    while (parent[i] !== i) i = parent[i] = parent[parent[i]];
+    return i;
+  };
+  const join = (a: number, b: number) => {
+    a = find(a);
+    b = find(b);
+    if (a !== b) parent[b] = a;
+  };
+  // Parts the source already tied together stay together.
+  const firstOf = new Map<string, number>();
+  list.forEach((b, i) => {
+    if (!b.group) return;
+    const f = firstOf.get(b.group);
+    if (f === undefined) firstOf.set(b.group, i);
+    else join(f, i);
+  });
+  // A piece whose centre lies inside another piece's footprint stands on it.
+  const CELL = 30; // metres
+  const cents = list.map((b) => centroid(b.outer));
+  const grid = new Map<string, number[]>();
+  cents.forEach((c, i) => {
+    const k = `${Math.floor(c[0] / CELL)},${Math.floor(c[1] / CELL)}`;
+    const cell = grid.get(k);
+    if (cell) cell.push(i);
+    else grid.set(k, [i]);
+  });
+  list.forEach((b, i) => {
+    const bb = bounds(b.outer);
+    for (let gx = Math.floor(bb.minX / CELL); gx <= Math.floor(bb.maxX / CELL); gx++) {
+      for (let gy = Math.floor(bb.minY / CELL); gy <= Math.floor(bb.maxY / CELL); gy++) {
+        for (const j of grid.get(`${gx},${gy}`) ?? []) {
+          if (j === i || find(i) === find(j)) continue;
+          const c = cents[j];
+          if (pointInRing(c, b.outer) && !b.holes.some((h) => pointInRing(c, h))) join(i, j);
+        }
+      }
+    }
+  });
+  const members = new Map<number, number[]>();
+  for (let i = 0; i < n; i++) {
+    const r = find(i);
+    const m = members.get(r);
+    if (m) m.push(i);
+    else members.set(r, [i]);
+  }
+  const out = list.slice();
+  for (const [root, idx] of members) {
+    if (idx.length < 2) continue;
+    const group = list[root].group ?? idx.map((i) => list[i].group).find(Boolean) ?? `stack-${root}`;
+    const main = idx.some((i) => isMainBuilding(list[i]));
+    for (const i of idx) out[i] = { ...list[i], group, main };
+  }
+  return out;
+}
+
 function printableBuildings(data: OsmData, mpm: number): { osm: OsmBuilding[]; meshes: MeshBuilding[] } {
+  const buildings = clusterStacks(data.buildings);
   const minArea = (MIN_BUILDING_MM * mpm) ** 2;
   const minWidth = MIN_BUILDING_WIDTH_MM * mpm;
   const waterArea = (MIN_WATER_BUILDING_MM * mpm) ** 2;
@@ -73,7 +145,7 @@ function printableBuildings(data: OsmData, mpm: number): { osm: OsmBuilding[]; m
     area >= minArea && width >= minWidth && (area >= waterArea || !inWater(centre));
 
   const groups = new Map<string, { area: number; width: number; centre: Vec2 }>();
-  for (const b of data.buildings) {
+  for (const b of buildings) {
     if (!b.group) continue;
     const g = groups.get(b.group);
     // Width of a footprint ≈ 2·area / perimeter (exact for long thin strips).
@@ -84,7 +156,7 @@ function printableBuildings(data: OsmData, mpm: number): { osm: OsmBuilding[]; m
       g.width = Math.max(g.width, width);
     }
   }
-  const osm = data.buildings.filter((b) => {
+  const osm = buildings.filter((b) => {
     const g = b.group ? groups.get(b.group)! : null;
     if (g) return ok(g.area, g.width, g.centre);
     return ok(b.footprint, (2 * b.footprint) / (perimeter(b.outer) || 1), centroid(b.outer));
@@ -295,63 +367,107 @@ function drapedArea(m: TriMesh, area: Area, ctx: Ctx, topOff: number, botOff: nu
   }
 }
 
-/* ── Ribbons: roads, rivers ──────────────────────────────────────────── */
+/* ── Merged outlines: roads, water ───────────────────────────────────────
+   Separate ribbons overlap at every junction and stack into ragged, z-fighting
+   slabs. Instead every centre line is stroked to a 2D outline with round joins
+   and caps, everything is merged into one clean outline cut to the frame, and
+   laid as a single draped slab.
 
-/** Pull a ribbon edge point back inside the frame along its cross-section. */
-function keepInside(p: Vec2, center: Vec2, clip: Vec2[]): Vec2 {
-  if (insideFrame(p, clip)) return p;
-  let lo = 0, hi = 1;
-  for (let i = 0; i < 10; i++) {
-    const t = (lo + hi) / 2;
-    const q: Vec2 = [center[0] + (p[0] - center[0]) * t, center[1] + (p[1] - center[1]) * t];
-    if (insideFrame(q, clip)) lo = t;
-    else hi = t;
+   This uses Clipper, which works in integer coordinates: a city's dense road
+   network has thousands of near-coincident edges, and float-based boolean
+   libraries regularly fail on them. */
+
+export type Outline = {
+  /** Centre lines stroked `width` metres wide. */
+  lines: { line: Vec2[]; width: number }[];
+  /** Filled areas (outer CCW, holes CW). */
+  areas: Area[];
+};
+
+/** Integer grid for Clipper: 0.005 mm at print size (at least 1 cm), far below a nozzle. */
+const gridStep = (ctx: Ctx) => Math.max(0.01, 0.005 * ctx.mpm);
+
+/** Strokes the lines (round joins and caps) and adds the areas, as Clipper paths on the grid. */
+function strokeOutline(src: Outline, ctx: Ctx): ClipperLib.Paths {
+  const q = gridStep(ctx);
+  const toPath = (pts: Vec2[]): ClipperLib.Path => pts.map(([x, y]) => ({ X: Math.round(x / q), Y: Math.round(y / q) }));
+  const subject: ClipperLib.Paths = [];
+
+  // One offset pass per stroke width (a city has only a handful of widths).
+  const byWidth = new Map<number, ClipperLib.Paths>();
+  for (const { line, width } of src.lines) {
+    const path = toPath(line).filter((p, i, a) => i === 0 || p.X !== a[i - 1].X || p.Y !== a[i - 1].Y);
+    if (path.length < 2) continue;
+    const w = Math.max(2, Math.round(width / q));
+    const list = byWidth.get(w);
+    if (list) list.push(path);
+    else byWidth.set(w, [path]);
   }
-  return [center[0] + (p[0] - center[0]) * lo, center[1] + (p[1] - center[1]) * lo];
+  // Round joins and caps, smooth to ~0.01 mm at print size.
+  const arcTolerance = Math.max(1, (0.01 * ctx.mpm) / q);
+  for (const [w, paths] of byWidth) {
+    const co = new ClipperLib.ClipperOffset(2, arcTolerance);
+    co.AddPaths(paths, ClipperLib.JoinType.jtRound, ClipperLib.EndType.etOpenRound);
+    const out: ClipperLib.Paths = [];
+    co.Execute(out, w / 2);
+    subject.push(...out);
+  }
+
+  for (const a of src.areas) {
+    subject.push(toPath(orient(a.outer, true)));
+    for (const h of a.holes) subject.push(toPath(orient(h, false)));
+  }
+  return subject;
 }
 
-function ribbon(m: TriMesh, line: Vec2[], width: number, ctx: Ctx, topOff: number, botOff: number) {
-  const { H, clip } = ctx;
-  const pts = densify(line, ctx.drape, false).filter(
-    (p, i, arr) => i === 0 || Math.hypot(p[0] - arr[i - 1][0], p[1] - arr[i - 1][1]) > 1e-3
+/**
+ * Merges stroked paths (non-zero union), removes `minus` (e.g. the area
+ * already taken by more important roads), cuts the rest to the frame and
+ * returns hole-aware areas (outer CCW, holes CW). Pieces and holes under
+ * `minArea` m² are dropped.
+ */
+function outlineToAreas(subject: ClipperLib.Paths, ctx: Ctx, minArea: number, minus: ClipperLib.Paths = []): Area[] {
+  if (!subject.length) return [];
+  const q = gridStep(ctx);
+  const frame = orient(ctx.clip, true).map(([x, y]) => ({ X: Math.round(x / q), Y: Math.round(y / q) }));
+
+  // Union ∩ frame, as paths.
+  const inFrame: ClipperLib.Paths = [];
+  const c = new ClipperLib.Clipper();
+  c.AddPaths(subject, ClipperLib.PolyType.ptSubject, true);
+  c.AddPath(frame, ClipperLib.PolyType.ptClip, true);
+  c.Execute(ClipperLib.ClipType.ctIntersection, inFrame, ClipperLib.PolyFillType.pftNonZero, ClipperLib.PolyFillType.pftNonZero);
+  if (!inFrame.length) return [];
+
+  // … minus whatever is already taken, as a tree (outers with their holes).
+  const tree = new ClipperLib.PolyTree();
+  const d = new ClipperLib.Clipper();
+  d.AddPaths(inFrame, ClipperLib.PolyType.ptSubject, true);
+  if (minus.length) d.AddPaths(minus, ClipperLib.PolyType.ptClip, true);
+  d.Execute(
+    minus.length ? ClipperLib.ClipType.ctDifference : ClipperLib.ClipType.ctUnion,
+    tree,
+    ClipperLib.PolyFillType.pftNonZero,
+    ClipperLib.PolyFillType.pftNonZero
   );
-  if (pts.length < 2) return;
-  const hw = width / 2;
-  const L: Vec2[] = [];
-  const R: Vec2[] = [];
-  for (let i = 0; i < pts.length; i++) {
-    const prev = pts[Math.max(0, i - 1)];
-    const next = pts[Math.min(pts.length - 1, i + 1)];
-    let tx = next[0] - prev[0], ty = next[1] - prev[1];
-    const tl = Math.hypot(tx, ty) || 1;
-    tx /= tl;
-    ty /= tl;
-    // Miter: widen at corners so the ribbon keeps its width, capped for hairpins.
-    let miter = 1;
-    if (i > 0 && i < pts.length - 1) {
-      const ax = pts[i][0] - prev[0], ay = pts[i][1] - prev[1];
-      const al = Math.hypot(ax, ay) || 1;
-      const cos = (ax / al) * tx + (ay / al) * ty;
-      miter = Math.min(2, 1 / Math.max(0.5, cos));
-    }
-    const nx = -ty * hw * miter, ny = tx * hw * miter;
-    L.push(keepInside([pts[i][0] + nx, pts[i][1] + ny], pts[i], clip));
-    R.push(keepInside([pts[i][0] - nx, pts[i][1] - ny], pts[i], clip));
+
+  const fromPath = (p: ClipperLib.Path): Vec2[] => ClipperLib.Clipper.CleanPolygon(p, 1.5).map((v) => [v.X * q, v.Y * q]);
+  const out: Area[] = [];
+  for (const ex of ClipperLib.JS.PolyTreeToExPolygons(tree)) {
+    const outer = fromPath(ex.outer);
+    if (outer.length < 3 || Math.abs(signedArea(outer)) < minArea) continue;
+    const holes = ex.holes
+      .map(fromPath)
+      .filter((h) => h.length >= 3 && Math.abs(signedArea(h)) >= minArea)
+      .map((h) => orient(h, false));
+    out.push({ outer: orient(outer, true), holes });
   }
-  const at = (p: Vec2, off: number) => P(p[0], p[1], H(p[0], p[1]) + off);
-  for (let i = 0; i < pts.length - 1; i++) {
-    const tx = pts[i + 1][0] - pts[i][0], ty = pts[i + 1][1] - pts[i][1];
-    m.quad(at(L[i], topOff), at(R[i], topOff), at(R[i + 1], topOff), at(L[i + 1], topOff), UP);
-    m.quad(at(L[i], botOff), at(R[i], botOff), at(R[i + 1], botOff), at(L[i + 1], botOff), DOWN);
-    m.quad(at(L[i], botOff), at(L[i + 1], botOff), at(L[i + 1], topOff), at(L[i], topOff), dir2(-ty, tx));
-    m.quad(at(R[i], botOff), at(R[i + 1], botOff), at(R[i + 1], topOff), at(R[i], topOff), dir2(ty, -tx));
-  }
-  // End caps face away from the neighbouring point.
-  const n = pts.length - 1;
-  for (const [i, j] of [[0, 1], [n, n - 1]]) {
-    const face = dir2(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]);
-    m.quad(at(L[i], botOff), at(R[i], botOff), at(R[i], topOff), at(L[i], topOff), face);
-  }
+  return out;
+}
+
+/** Strokes, merges and cuts `src` to the frame (see outlineToAreas). */
+function mergeToFrame(src: Outline, ctx: Ctx, minArea: number): Area[] {
+  return outlineToAreas(strokeOutline(src, ctx), ctx, minArea);
 }
 
 /* ── Buildings ───────────────────────────────────────────────────────── */
@@ -689,8 +805,7 @@ const isMainMesh = (b: MeshBuilding) => b.height >= 30 || b.footprint >= 4000;
 
 /* ── Trees ───────────────────────────────────────────────────────────── */
 
-/** Printed tree height. Smaller trees print as blobs or snap off the plate. */
-export const TREE_PRINT_MM = 6;
+// Printed tree height (TREE_PRINT_MM, printSize.ts): smaller trees print as blobs or snap off the plate.
 const MAX_TREES = 6000;
 /** Total triangles the tree layer may hold, so dense parks don't explode the file. */
 const TREE_TRI_BUDGET = 800_000;
@@ -978,7 +1093,8 @@ export async function buildExploreModel(
 ): Promise<ModelFile[]> {
   const ctx = makeCtx(shape, heights, opts.relief);
   const { mpm } = ctx;
-  const layers: { key: ExploreLayer; geom: THREE.BufferGeometry | null }[] = [];
+  /** One GLB per entry; `part` splits a layer into separately hideable pieces (road kinds). */
+  const layers: { key: ExploreLayer; geom: THREE.BufferGeometry | null; part?: { key: string; label: string } }[] = [];
 
   onProgress?.("Sculpting terrain");
   await tick();
@@ -997,11 +1113,25 @@ export async function buildExploreModel(
 
   onProgress?.("Laying roads");
   await tick();
-  const roads = new TriMesh();
-  roads.anchor = (v) => [v[0], ctx.H(v[0], -v[2]), v[2]];
   const minRoad = 0.7 * mpm;
-  for (const r of data.roads) ribbon(roads, r.line, Math.max(r.width, minRoad), ctx, 0.45 * mpm, -0.4 * mpm);
-  layers.push({ key: "roads", geom: roads.geometry() });
+  const speck = (0.4 * mpm) ** 2; // anything under ~0.4 mm across won't print
+  // One mesh per road kind, so the Studio can hide kinds one by one. Kinds go
+  // in priority order and each gives up the area already taken by the ones
+  // before it: junctions stay clean, and hiding footpaths never leaves a hole
+  // in a main road.
+  const taken: ClipperLib.Paths = [];
+  for (const kind of ROAD_KINDS) {
+    const lines = data.roads
+      .filter((r) => (r.kind ?? "local") === kind.key)
+      .map((r) => ({ line: r.line, width: Math.max(r.width, minRoad) }));
+    if (!lines.length) continue;
+    const stroked = strokeOutline({ lines, areas: [] }, ctx);
+    const m = new TriMesh();
+    m.anchor = (v) => [v[0], ctx.H(v[0], -v[2]), v[2]];
+    for (const a of outlineToAreas(stroked, ctx, speck, taken)) drapedArea(m, a, ctx, 0.45 * mpm, -0.4 * mpm);
+    taken.push(...stroked);
+    layers.push({ key: "roads", geom: m.geometry(), part: { key: roadPartKey(kind.key), label: kind.label } });
+  }
 
   onProgress?.("Planting greenery");
   await tick();
@@ -1015,8 +1145,11 @@ export async function buildExploreModel(
   await tick();
   const water = new TriMesh();
   water.anchor = (v) => [v[0], ctx.H(v[0], -v[2]), v[2]];
-  for (const a of data.water) drapedArea(water, a, ctx, 0.35 * mpm, -0.5 * mpm);
-  for (const l of data.waterLines) ribbon(water, l.line, Math.max(l.width, minRoad), ctx, 0.35 * mpm, -0.5 * mpm);
+  const waterOutline: Outline = {
+    lines: data.waterLines.map((l) => ({ line: l.line, width: Math.max(l.width, minRoad) })),
+    areas: data.water,
+  };
+  for (const a of mergeToFrame(waterOutline, ctx, speck)) drapedArea(water, a, ctx, 0.35 * mpm, -0.5 * mpm);
   layers.push({ key: "water", geom: water.geometry() });
 
   onProgress?.("Packing layers");
@@ -1024,15 +1157,26 @@ export async function buildExploreModel(
   const { GLTFExporter } = await import("three/examples/jsm/exporters/GLTFExporter.js");
   const exporter = new GLTFExporter();
   const files: ModelFile[] = [];
-  for (const { key, geom: raw } of layers) {
+  // A frame rotated on the map comes into the Studio squared up with the bed:
+  // turn everything back by the frame's rotation (custom outlines have none).
+  const turn = shape.kind !== "custom" && shape.rotation ? new THREE.Matrix4().makeRotationY((shape.rotation * Math.PI) / 180) : null;
+  for (const { key, geom: raw, part } of layers) {
     if (!raw || !raw.getAttribute("position")?.count) continue;
-    // Ground-hugging layers: weld shared corners (≈5× smaller files, smooth
-    // shading). Buildings and trees keep crisp per-face normals.
+    if (turn) {
+      raw.applyMatrix4(turn);
+      const anchor = raw.getAttribute("_anchor") as THREE.BufferAttribute | undefined;
+      if (anchor) anchor.applyMatrix4(turn);
+    }
+    // Ground-hugging layers: weld shared corners (much smaller files) with
+    // smooth shading across gentle slopes but a hard crease at slab edges, so
+    // roads and water read as neat, sharp-edged strips. Buildings and trees
+    // keep crisp per-face normals.
     let geom = raw;
     if (SMOOTH_LAYERS.has(key)) {
       raw.deleteAttribute("normal");
-      geom = mergeVertices(raw, 1e-4);
-      geom.computeVertexNormals();
+      const creased = toCreasedNormals(raw, Math.PI / 6);
+      geom = mergeVertices(creased, 1e-4);
+      if (creased !== raw) creased.dispose();
       raw.dispose();
     }
     const scene = new THREE.Scene();
@@ -1040,7 +1184,7 @@ export async function buildExploreModel(
       geom,
       new THREE.MeshStandardMaterial({ color: "#e9e6df", roughness: 0.6, metalness: 0.05 })
     );
-    mesh.name = key;
+    mesh.name = part?.key ?? key;
     // Exported as glTF extras → userData in the Studio: the terrain's bottom is
     // one flat plane, the only part that moves when the base is thickened.
     if (key === "terrain") mesh.userData.flatBase = true;
@@ -1048,7 +1192,8 @@ export async function buildExploreModel(
     const glb = (await exporter.parseAsync(scene, { binary: true })) as ArrayBuffer;
     geom.dispose();
     const url = URL.createObjectURL(new Blob([glb], { type: "model/gltf-binary" }));
-    files.push({ name: `${key}.glb`, url, ext: "glb", layer: key, isSubPart: false, partKey: key, partName: LAYER_LABELS[key] });
+    const partKey = part?.key ?? key;
+    files.push({ name: `${partKey}.glb`, url, ext: "glb", layer: key, isSubPart: false, partKey, partName: part?.label ?? LAYER_LABELS[key] });
     await tick();
   }
   return files;

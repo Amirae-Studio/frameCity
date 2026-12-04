@@ -1,13 +1,40 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import maplibregl, {
-  type GeoJSONSource,
-  type Map as MLMap,
-  type MapMouseEvent,
-  type MapTouchEvent,
-} from "maplibre-gl";
+import type {
+  GeoJSONSource,
+  Map as MBMap,
+  MapMouseEvent,
+  MapTouchEvent,
+} from "mapbox-gl";
+import type MapboxGL from "mapbox-gl";
+import type { Marker } from "mapbox-gl";
+import "mapbox-gl/dist/mapbox-gl.css";
 import "maplibre-gl/dist/maplibre-gl.css";
+
+/*
+ * Two map engines: Mapbox GL (Mapbox maps) and MapLibre (the free map —
+ * Mapbox GL's open fork, same API for everything used here). They must never
+ * both be loaded at once: each registers its classes on shared globals for
+ * worker messaging, and together they corrupt each other ("reading 'omit'").
+ * So each is imported only when needed.
+ */
+type Engine = typeof MapboxGL;
+const engines: Partial<Record<"mapbox" | "free", Engine>> = {};
+async function loadEngine(p: "mapbox" | "free"): Promise<Engine> {
+  if (engines[p]) return engines[p]!;
+  if (p === "mapbox") {
+    const gl = (await import("mapbox-gl")).default;
+    if (MAPBOX_TOKEN) gl.accessToken = MAPBOX_TOKEN;
+    engines.mapbox = gl;
+  } else {
+    const gl = (await import("maplibre-gl")).default;
+    // MapLibre is typed as Mapbox GL: the calls made here exist in both; the
+    // Mapbox-only ones (Standard config, emissive strength) are guarded.
+    engines.free = gl as unknown as Engine;
+  }
+  return engines[p]!;
+}
 import {
   Circle,
   Crosshair,
@@ -42,73 +69,155 @@ import {
   type ShapeKind,
   type Vec2,
 } from "@/lib/explore/geo";
-import { PRINT_MM } from "@/lib/explore/buildModel";
+import { PRINT_MM } from "@/lib/explore/printSize";
+import { useTheme } from "@/lib/theme";
 
+/*
+ * Basemaps: Mapbox GL JS drawing Mapbox Standard (the same engine and data
+ * Mapbox Studio uses): small vector tiles drawn in the browser, 3D buildings
+ * included. Billed per map load, not per tile.
+ * - Street map: the project's Mapbox Studio style (built on Standard), or
+ *   mapbox/standard when none is set.
+ * - Satellite: mapbox/standard-satellite, or the project's own satellite style.
+ *
+ * Neutral map display is a hard requirement: no country/state borders and no
+ * country, state or sea names. Standard's own switches enforce it below, on
+ * top of whatever the Studio style says.
+ */
+const MAPBOX_TOKEN: string | undefined = process.env.NEXT_PUBLIC_MAPBOX_TOKEN || undefined;
+
+/** Accepts "user/styleId" or a "mapbox://styles/user/styleId" URL. */
+function styleUrl(v?: string) {
+  const id = v?.trim().replace(/^mapbox:\/\/styles\//, "").replace(/\/$/, "");
+  return id ? `mapbox://styles/${id}` : undefined;
+}
+const STREET_STYLE = styleUrl(process.env.NEXT_PUBLIC_MAPBOX_STREET_STYLE) ?? "mapbox://styles/mapbox/standard";
+/** Street style used in dark mode; falls back to the light one when unset. */
+const STREET_STYLE_DARK = styleUrl(process.env.NEXT_PUBLIC_MAPBOX_STREET_STYLE_DARK) ?? STREET_STYLE;
+const SATELLITE_STYLE =
+  styleUrl(process.env.NEXT_PUBLIC_MAPBOX_SATELLITE_STYLE) ?? "mapbox://styles/mapbox/standard-satellite";
+/** The Mapbox style for a view: satellite, or the street style for the theme. */
+function mapboxStyle(satellite: boolean, dark: boolean) {
+  return satellite ? SATELLITE_STYLE : dark ? STREET_STYLE_DARK : STREET_STYLE;
+}
+
+/*
+ * Which map to use: Mapbox (above) or the free map.
+ *
+ * - NEXT_PUBLIC_USE_MAPBOX=false → always the free map.
+ * - NEXT_PUBLIC_USE_MAPBOX=true, or unset → Mapbox when a token is set,
+ *   otherwise the free map.
+ * - Mapbox refusing the token (bad token, billing/free limit reached, rate
+ *   limit) or missing the style switches to the free map on its own, so the
+ *   map never goes blank.
+ */
+type Provider = "mapbox" | "free";
+const USE_MAPBOX_FLAG = (process.env.NEXT_PUBLIC_USE_MAPBOX ?? "").trim().toLowerCase();
+const MAPBOX_DISABLED = ["false", "0", "no", "off"].includes(USE_MAPBOX_FLAG);
+const START_PROVIDER: Provider = MAPBOX_TOKEN && !MAPBOX_DISABLED ? "mapbox" : "free";
+
+
+/*
+ * Free basemaps (no key, no billing), with the same neutral display:
+ * - Satellite: Esri World Imagery (photos only, no labels or borders) plus
+ *   Esri's roads-only reference layer.
+ * - Street: OpenFreeMap vector tiles, minus every border line and every
+ *   country, state and sea name; capitals aren't marked.
+ */
 const ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services";
-
-/** Optional: with a Mapbox token the map uses Mapbox satellite imagery and
- *  geocoding (same as the Blender BLOSM setup). Without one, Esri + Photon. */
-const MAPBOX_TOKEN = process.env.NEXT_PUBLIC_MAPBOX_TOKEN;
-
-const mapboxRaster = (style: string): maplibregl.RasterSourceSpecification => ({
-  type: "raster",
-  tiles: [`https://api.mapbox.com/styles/v1/mapbox/${style}/tiles/256/{z}/{x}/{y}@2x?access_token=${MAPBOX_TOKEN}`],
-  tileSize: 256,
-  maxzoom: 22,
-  attribution: "© Mapbox © OpenStreetMap contributors",
-});
-
-const ESRI_STYLE: maplibregl.StyleSpecification = {
+type AnyStyle = Record<string, unknown>;
+const FREE_SATELLITE_STYLE: AnyStyle = {
   version: 8,
   sources: {
-    satellite: {
+    imagery: {
       type: "raster",
       tiles: [`${ESRI}/World_Imagery/MapServer/tile/{z}/{y}/{x}`],
       tileSize: 256,
       maxzoom: 19,
       attribution: "Imagery © Esri, Maxar, Earthstar Geographics",
     },
-    transport: {
+    roads: {
       type: "raster",
       tiles: [`${ESRI}/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}`],
       tileSize: 256,
       maxzoom: 19,
     },
-    places: {
-      type: "raster",
-      tiles: [`${ESRI}/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}`],
-      tileSize: 256,
-      maxzoom: 19,
-    },
-    streets: {
-      type: "raster",
-      tiles: ["a", "b", "c", "d"].map(
-        (s) => `https://${s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}@2x.png`
-      ),
-      tileSize: 256,
-      maxzoom: 20,
-      attribution: "© OpenStreetMap contributors © CARTO",
-    },
   },
   layers: [
-    { id: "satellite", type: "raster", source: "satellite" },
-    { id: "transport", type: "raster", source: "transport", paint: { "raster-opacity": 0.75 } },
-    { id: "places", type: "raster", source: "places" },
-    { id: "streets", type: "raster", source: "streets", layout: { visibility: "none" } },
+    { id: "imagery", type: "raster", source: "imagery" },
+    { id: "roads", type: "raster", source: "roads", paint: { "raster-opacity": 0.75 } },
   ],
 };
-
-const MAPBOX_STYLE: maplibregl.StyleSpecification = {
+/** Shown for the moment the free street style is being fetched. */
+const BLANK_STYLE: AnyStyle = {
   version: 8,
-  sources: { satellite: mapboxRaster("satellite-streets-v12"), streets: mapboxRaster("streets-v12") },
-  layers: [
-    { id: "satellite", type: "raster", source: "satellite" },
-    { id: "streets", type: "raster", source: "streets", layout: { visibility: "none" } },
-  ],
+  sources: {},
+  layers: [{ id: "bg", type: "background", paint: { "background-color": "#eef3f0" } }],
 };
 
-const MAP_STYLE = MAPBOX_TOKEN ? MAPBOX_STYLE : ESRI_STYLE;
-const SAT_LAYERS = MAPBOX_TOKEN ? ["satellite"] : ["satellite", "transport", "places"];
+const FREE_STREET_URL = "https://tiles.openfreemap.org/styles/liberty";
+let freeStreetPromise: Promise<AnyStyle> | null = null;
+
+function isPolitical(layer: { id: string; "source-layer"?: string }) {
+  const src = layer["source-layer"];
+  if (src === "boundary" || src === "water_name") return true; // border lines, sea names
+  return /^label_(country|state)/.test(layer.id);
+}
+
+/** OpenFreeMap's street style with borders and political names removed. */
+function freeStreetStyle(): Promise<AnyStyle> {
+  freeStreetPromise ??= (async () => {
+    const res = await fetch(FREE_STREET_URL);
+    if (!res.ok) throw new Error(`Street map style ${res.status}`);
+    const style = (await res.json()) as { layers: ({ id: string; "source-layer"?: string; layout?: AnyStyle })[] } & AnyStyle;
+    style.layers = style.layers
+      .filter((l) => !isPolitical(l))
+      // Capitals get a star; drop it so no city is marked as anyone's capital.
+      .map((l) => (l.id === "label_city_capital" ? { ...l, layout: { ...l.layout, "icon-image": "" } } : l));
+    return style;
+  })().catch((err) => {
+    freeStreetPromise = null;
+    throw err;
+  });
+  return freeStreetPromise;
+}
+
+/** What's missing for the map to show, or null when it's ready. The free map
+ *  needs no setup, so this is only ever about Mapbox. */
+const SETUP_ISSUE: string | null = null;
+
+/** Standard's style fragment that the switches below apply to. */
+const BASEMAP = "basemap";
+/** Place names show only from this zoom in. Zoomed further out they are
+ *  country and state names (and sea names), which must never appear. */
+const PLACE_LABEL_MIN_ZOOM = 10;
+
+/** The neutral-display switches for a given zoom. */
+function neutralConfig(zoom: number) {
+  return { showAdminBoundaries: false, showPlaceLabels: zoom >= PLACE_LABEL_MIN_ZOOM };
+}
+
+/** "Use my location" needs the geolocation permission. Inside MakerLab's
+ *  sandboxed iframe it may be withheld; then the button is hidden rather than
+ *  failing on click. (Browsers without featurePolicy just try.) */
+const CAN_LOCATE =
+  typeof navigator !== "undefined" &&
+  "geolocation" in navigator &&
+  ((document as Document & { featurePolicy?: { allowsFeature(f: string): boolean } }).featurePolicy?.allowsFeature(
+    "geolocation"
+  ) ?? true);
+
+/** Farther than this, a search result or preset city is jumped to, not flown
+ *  to: a long flight loads tiles all along the way before the ones that matter. */
+const FLY_MAX_KM = 40;
+
+function haversineKm([lng1, lat1]: LngLat, [lng2, lat2]: LngLat) {
+  const rad = Math.PI / 180;
+  const a =
+    Math.sin(((lat2 - lat1) * rad) / 2) ** 2 +
+    Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(((lng2 - lng1) * rad) / 2) ** 2;
+  return 12742 * Math.asin(Math.sqrt(a));
+}
 
 const SHAPES: [ShapeKind, string, typeof Square][] = [
   ["square", "Square", Square],
@@ -120,13 +229,24 @@ const SHAPES: [ShapeKind, string, typeof Square][] = [
   ["custom", "Custom", PenTool],
 ];
 
-const ACCENT = "#e5b229";
+const ACCENT = "#1fa463";
 
 export const MIN_SIZE = 150;
 export const MAX_SIZE = 2000;
 
 /** Screen distance (px) between the frame's top edge and its rotate knob. */
 const KNOB_GAP = 36;
+
+/** Quick-start places shown under the search, so a first-time visitor can try
+ *  the app in one click. Each centres on a well-known, building-dense spot. */
+const PRESET_CITIES: { name: string; spot: string; center: LngLat }[] = [
+  { name: "Paris", spot: "Eiffel Tower", center: [2.2945, 48.8584] },
+  { name: "New York", spot: "Midtown Manhattan", center: [-73.9855, 40.758] },
+  { name: "London", spot: "Westminster", center: [-0.1246, 51.5007] },
+  { name: "Tokyo", spot: "Shibuya Crossing", center: [139.7005, 35.6595] },
+  { name: "Rome", spot: "Colosseum", center: [12.4922, 41.8902] },
+  { name: "Sydney", spot: "Opera House", center: [151.2153, -33.8568] },
+];
 
 type SearchHit = {
   id: string;
@@ -232,17 +352,29 @@ export function MapPicker({
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
-  const mapRef = useRef<MLMap | null>(null);
-  const labelRef = useRef<maplibregl.Marker | null>(null);
-  const gripRef = useRef<maplibregl.Marker | null>(null);
+  const mapRef = useRef<MBMap | null>(null);
+  const labelRef = useRef<Marker | null>(null);
+  const gripRef = useRef<Marker | null>(null);
   const shapeRef = useRef(shape);
   shapeRef.current = shape;
   const lockedRef = useRef(locked);
   lockedRef.current = locked;
   const onShapeChangeRef = useRef(onShapeChange);
   onShapeChangeRef.current = onShapeChange;
-  const [ready, setReady] = useState(false);
-  const [satellite, setSatellite] = useState(true);
+  /** Counts finished style loads; the overlay exists once it's above 0. */
+  const [styleGen, setStyleGen] = useState(0);
+  const ready = styleGen > 0;
+  const [satellite, setSatellite] = useState(false); // street map by default
+  const satelliteRef = useRef(satellite);
+  // Dark mode swaps the Mapbox street style (satellite and the free map stay).
+  const dark = useTheme().mode === "dark";
+  const darkRef = useRef(dark);
+  /** Mapbox or the free map; switches to free on its own if Mapbox fails. */
+  const [provider, setProvider] = useState<Provider>(START_PROVIDER);
+  /** Bumped when a map engine finishes loading, so the map effect runs again. */
+  const [enginesLoaded, setEnginesLoaded] = useState(0);
+  /** A setup or Mapbox problem to show over the map (bad token, missing style). */
+  const [mapIssue, setMapIssue] = useState<string | null>(SETUP_ISSUE);
   const [grab, setGrab] = useState<Grab | null>(null);
   const grabRef = useRef<Grab | null>(null);
   grabRef.current = grab;
@@ -271,7 +403,7 @@ export function MapPicker({
     // The customise panel sits on the right on desktop.
     const right = lockedRef.current && w >= 768 ? 400 : side;
     return {
-      top: Math.min(lockedRef.current ? 40 : 84 + KNOB_GAP, h * 0.25),
+      top: Math.min(lockedRef.current ? 40 : 124 + KNOB_GAP, h * 0.3),
       bottom: Math.min(panel ? panel + 52 : 48, h * 0.5),
       left: side,
       right: Math.min(right, w * 0.6),
@@ -279,14 +411,21 @@ export function MapPicker({
   }, []);
 
   /** Animate the camera so the whole frame sits in the clear area. `fly`
-   *  arcs out and back in like flyTo, for jumps to somewhere far away. */
+   *  arcs out and back in like flyTo for nearby moves; somewhere far away
+   *  (another city) is jumped to directly, because a long flight fetches and
+   *  decodes dozens of tiles along the way that hold up the ones at the end. */
   const fitFrame = useCallback(
     (s: FrameShape = shapeRef.current, { instant = false, fly = false } = {}) => {
       const map = mapRef.current;
       const pts = lockedRef.current ? shapeLngLatRing(s) : editExtent(s);
       if (!map || !pts.length) return;
+      if (fly) {
+        const c = map.getCenter();
+        const km = haversineKm([c.lng, c.lat], s.center);
+        if (km > FLY_MAX_KM) instant = true;
+      }
       // flyTo turns an explicit `duration: undefined` into NaN, so leave it out.
-      const timing = fly ? { linear: false, speed: 1.6 } : { duration: instant ? 0 : 500 };
+      const timing = fly && !instant ? { linear: false, speed: 1.6 } : { duration: instant ? 0 : 500 };
       map.fitBounds(lngLatBounds(pts), { padding: fitPadding(), maxZoom: 18, ...timing });
     },
     [fitPadding]
@@ -431,37 +570,210 @@ export function MapPicker({
     if (!containerRef.current) return;
     const el = containerRef.current;
     const px = Math.min(el.clientWidth, el.clientHeight) || 600;
-    const map = new maplibregl.Map({
+    const zoom = zoomForSize(shapeRef.current.size, shapeRef.current.center[1], px);
+    const isMapbox = provider === "mapbox";
+    const gl = engines[provider];
+    if (!gl) {
+      // Load this provider's engine first; the effect runs again once it's in.
+      let alive = true;
+      loadEngine(provider)
+        .then(() => alive && setEnginesLoaded((n) => n + 1))
+        .catch((err: Error) => {
+          if (!alive) return;
+          if (provider === "mapbox") setProvider("free");
+          else setMapIssue(`Couldn't load the map: ${err.message}`);
+        });
+      return () => {
+        alive = false;
+      };
+    }
+    // A new map (first run, or after switching provider) has no overlay yet.
+    setStyleGen(0);
+    const firstStyle = isMapbox
+      ? mapboxStyle(satelliteRef.current, darkRef.current)
+      : satelliteRef.current
+        ? FREE_SATELLITE_STYLE
+        : BLANK_STYLE; // the free street style is fetched just below
+    const map = new gl.Map({
       container: el,
-      style: MAP_STYLE,
+      style: firstStyle as string,
+      ...(isMapbox
+        ? {
+            config: { [BASEMAP]: neutralConfig(zoom) },
+            // Flat top-down map: the frame is drawn on the ground in Web Mercator.
+            projection: "mercator" as const,
+          }
+        : {}),
       center: shapeRef.current.center,
-      zoom: zoomForSize(shapeRef.current.size, shapeRef.current.center[1], px),
+      zoom,
       maxZoom: 19,
-      attributionControl: { compact: true },
+      attributionControl: false,
       dragRotate: false,
       pitchWithRotate: false,
     });
     mapRef.current = map;
     map.touchZoomRotate.disableRotation();
-    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
-    map.addControl(new maplibregl.ScaleControl({ unit: "metric" }), "bottom-left");
+    map.addControl(new gl.NavigationControl({ showCompass: false }), "top-right");
+    map.addControl(new gl.ScaleControl({ unit: "metric" }), "bottom-left");
+    map.addControl(new gl.AttributionControl({ compact: true }), "bottom-right");
+
+    /** Mapbox failed (refused token, free limit or billing, missing style):
+     *  carry on with the free map instead of leaving a broken one. */
+    let fellBack = false;
+    const fallBackToFree = (why: string) => {
+      if (!isMapbox || fellBack) return;
+      fellBack = true;
+      console.warn(`[MapPicker] ${why} — switching to the free map`);
+      setMapIssue(null);
+      setProvider("free");
+    };
+
+    // Place names follow the zoom (see PLACE_LABEL_MIN_ZOOM): flip the switch
+    // only when crossing the threshold, since each change re-lays out labels.
+    let placeLabels = neutralConfig(zoom).showPlaceLabels;
+    const applyNeutral = (force = false) => {
+      // Mapbox Standard's switches; the free styles are neutral already.
+      if (!isMapbox) return;
+      const want = neutralConfig(map.getZoom());
+      if (!force && want.showPlaceLabels === placeLabels) return;
+      placeLabels = want.showPlaceLabels;
+      for (const [key, value] of Object.entries(want)) map.setConfigProperty(BASEMAP, key, value);
+    };
+    map.on("zoom", () => applyNeutral());
+
+    // Mapbox answers 401/403 for a bad or URL-restricted token, and 404 for a
+    // style it can't find (wrong ID, or a style owned by another account).
+    // Say so instead of leaving a blank map.
+    // Every problem is kept and listed (the first one is usually the cause),
+    // so one screenshot of the alert is enough to diagnose a broken map.
+    const issues: string[] = [];
+    const report = (issue: string) => {
+      const clean = issue.replace(/access_token=[^&\s]+/g, "access_token=…");
+      // Every tile fails the same way: report each problem once.
+      if (issues.includes(clean)) return;
+      issues.push(clean);
+      console.warn(`[MapPicker] ${clean}`);
+      setMapIssue(issues.join("\n"));
+    };
+    let styleLoaded = false;
+    let lastError = "";
+    // When a request fails with no HTTP answer, find out why: what the page's
+    // own CSP allows, and whether Mapbox and another host are reachable.
+    let probed = false;
+    const probe = async () => {
+      if (probed) return;
+      probed = true;
+      const out: string[] = [];
+      try {
+        const res = await fetch(location.href, { cache: "no-store" });
+        const csp = res.headers.get("content-security-policy");
+        const connect = csp?.split(";").map((d) => d.trim()).find((d) => d.startsWith("connect-src"));
+        out.push(
+          !csp
+            ? "page sends no CSP header"
+            : !connect
+              ? "page CSP has no connect-src"
+              : `page CSP ${connect.includes("api.mapbox.com") ? "allows" : "does NOT allow"} api.mapbox.com`,
+        );
+        // The whole policy the host served, to compare with the one submitted.
+        if (csp) out.push(`served CSP: ${csp.replace(/\s+/g, " ").slice(0, 900)}`);
+      } catch (e) {
+        out.push(`page headers unreadable (${(e as Error).message})`);
+      }
+      const meta = document.querySelector('meta[http-equiv="Content-Security-Policy" i]')?.getAttribute("content");
+      if (meta) out.push(`meta CSP: ${meta.slice(0, 160)}`);
+      const styleHttp = mapboxStyle(false, darkRef.current).replace("mapbox://styles/", "https://api.mapbox.com/styles/v1/");
+      for (const [name, url] of [
+        ["Mapbox", `${styleHttp}?access_token=${MAPBOX_TOKEN}`],
+        ["Photon", "https://photon.komoot.io/api/?q=paris&limit=1"],
+      ]) {
+        try {
+          out.push(`${name} HTTP ${(await fetch(url, { cache: "no-store" })).status}`);
+        } catch (e) {
+          out.push(`${name} failed (${(e as Error).message})`);
+        }
+      }
+      out.push(
+        `fetch ${/\[native code\]/.test(String(window.fetch)) ? "native" : "wrapped"}, ${navigator.onLine ? "online" : "offline"}, ${window === window.top ? "top window" : "in iframe"}`,
+      );
+      report(`Checks: ${out.join(" · ")}`);
+    };
+    map.on("error", (e) => {
+      const { error } = e as unknown as { error?: { status?: number; url?: string; message?: string } };
+      if (!error) return;
+      lastError = error.message || String(error);
+      if ((process.env.NODE_ENV !== "production")) console.debug("[MapPicker] map error", error.status, error.url?.replace(/access_token=[^&]+/, "…"), error.message);
+      const which = satelliteRef.current ? "satellite" : "street";
+      const fromMapbox = !!error.url?.includes("api.mapbox.com");
+      // 401/403: bad or restricted token, or the account is off (free limit
+      // reached without billing). 402: payment required. 429: rate limited.
+      // 404 on a style: wrong style ID. All mean Mapbox can't serve this map.
+      if (
+        fromMapbox &&
+        ([401, 402, 403, 429].includes(error.status ?? 0) || (error.status === 404 && error.url!.includes("/styles/")))
+      ) {
+        fallBackToFree(`Mapbox answered ${error.status}`);
+        return;
+      }
+      if (error.url?.includes("api.mapbox.com") && (error.status === 401 || error.status === 403)) {
+        report(`Mapbox refused the token (${error.status}). Check its URL restrictions and that the Mapbox account is active, with billing set up`);
+      } else if (error.url?.includes("api.mapbox.com") && error.status === 404) {
+        report(`Mapbox can't find the ${which} style (404)`);
+      } else if (!styleLoaded) {
+        // No HTTP status: the request never completed, usually because the
+        // host page's security policy (CSP), the sandbox or a content
+        // blocker stopped it.
+        report(`Couldn't load the map: ${lastError}`);
+        void probe();
+      }
+    });
+    // Anything the page's security policy blocks (a host missing from
+    // connect-src, a worker, WebAssembly…) fails silently otherwise.
+    const onCsp = (e: SecurityPolicyViolationEvent) => {
+      if (!styleLoaded) report(`Blocked by the page's security policy: ${e.violatedDirective} ${e.blockedURI}`);
+    };
+    document.addEventListener("securitypolicyviolation", onCsp);
+    // Last resort: the style never finished loading, with no error event.
+    const watchdog = setTimeout(() => {
+      if (styleLoaded) return;
+      if (isMapbox) {
+        fallBackToFree("Mapbox didn't load within 20 seconds");
+        return;
+      }
+      if (!issues.length) report("The map didn't finish loading within 20 seconds");
+      void probe();
+    }, 20000);
+
+    // Free street map: its style is fetched (and cleaned of political layers) first.
+    if (!isMapbox && !satelliteRef.current) {
+      freeStreetStyle()
+        .then((s) => {
+          if (mapRef.current === map && !satelliteRef.current) map.setStyle(s as never, { diff: false } as never);
+        })
+        .catch((err: Error) => report(`Couldn't load the street map: ${err.message}`));
+    }
 
     const badge = document.createElement("div");
     badge.className =
-      "pointer-events-none whitespace-nowrap rounded-full border border-white/20 bg-black/75 px-2.5 py-1 font-mono text-[10.5px] font-medium tracking-wide text-white shadow-lg backdrop-blur-md";
-    labelRef.current = new maplibregl.Marker({ element: badge, anchor: "top", offset: [0, 12] })
+      "pointer-events-none whitespace-nowrap rounded-full bg-white px-2.5 py-1 font-mono text-[10.5px] font-medium tracking-wide text-[#15201a] shadow-lg";
+    labelRef.current = new gl.Marker({ element: badge, anchor: "top", offset: [0, 12] })
       .setLngLat(shapeRef.current.center)
       .addTo(map);
 
     // Centre grip: always grabs the frame, even when it fills the screen.
     const grip = document.createElement("div");
     grip.className =
-      "pointer-events-none flex h-8 w-8 items-center justify-center rounded-full border-2 border-white bg-black/60 text-white shadow-lg backdrop-blur-sm";
+      "pointer-events-none flex h-8 w-8 items-center justify-center rounded-full border-2 border-white bg-[#1fa463] text-white shadow-lg";
     grip.innerHTML =
       '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v20M2 12h20M9 5l3-3 3 3M9 19l3 3 3-3M5 9l-3 3 3 3M19 9l3 3-3 3"/></svg>';
-    gripRef.current = new maplibregl.Marker({ element: grip }).setLngLat(shapeRef.current.center).addTo(map);
+    gripRef.current = new gl.Marker({ element: grip }).setLngLat(shapeRef.current.center).addTo(map);
 
-    map.on("load", () => {
+    // The frame overlay lives in the style, so it is (re)added each time a
+    // style finishes loading: on start, and after switching street/satellite.
+    map.on("style.load", () => {
+      styleLoaded = true;
+      clearTimeout(watchdog);
+      applyNeutral(true);
       map.addSource("mask", { type: "geojson", data: emptyFc() });
       map.addSource("frame", { type: "geojson", data: emptyFc() });
       map.addSource("draft", { type: "geojson", data: emptyFc() });
@@ -526,7 +838,14 @@ export function MapPicker({
           "circle-stroke-width": 2,
         },
       });
-      setReady(true);
+      // Standard lights the scene (e.g. a dawn preset); keep the frame
+      // overlay at full brightness regardless.
+      if (isMapbox) {
+        for (const id of ["mask", "frame-fill"]) map.setPaintProperty(id, "fill-emissive-strength", 1);
+        for (const id of ["frame-glow", "frame-line", "guides", "draft-line"]) map.setPaintProperty(id, "line-emissive-strength", 1);
+        for (const id of ["vertices", "handles"]) map.setPaintProperty(id, "circle-emissive-strength", 1);
+      }
+      setStyleGen((g) => g + 1);
     });
 
     // Handles keep a fixed screen distance from the frame, so redraw on zoom.
@@ -568,6 +887,7 @@ export function MapPicker({
       const pad = touch ? 16 : 6;
       if (drawingRef.current || lockedRef.current) return null;
       const { x, y } = e.point;
+      if (!map.getLayer("handles")) return null; // style still (re)loading
       const [f] = map.queryRenderedFeatures(
         [
           [x - pad, y - pad],
@@ -575,7 +895,7 @@ export function MapPicker({
         ],
         { layers: ["handles", "vertices"] }
       );
-      if (f?.layer.id === "vertices") return { kind: "vertex", i: Number(f.properties?.i) };
+      if (f?.layer?.id === "vertices") return { kind: "vertex", i: Number(f.properties?.i) };
       if (f) return { kind: f.properties?.role === "rotate" ? "rotate" : "resize" };
       const s = shapeRef.current;
       const ring = shapePolygon(s);
@@ -673,18 +993,21 @@ export function MapPicker({
 
     return () => {
       ro.disconnect();
+      clearTimeout(watchdog);
+      document.removeEventListener("securitypolicyviolation", onCsp);
       window.removeEventListener("mouseup", end);
       labelRef.current = null;
       gripRef.current = null;
       map.remove();
       mapRef.current = null;
     };
-  }, [finishDrawing, renderDraft, renderHandles, checkOffscreen]);
+  }, [finishDrawing, renderDraft, renderHandles, checkOffscreen, provider, enginesLoaded]);
 
   // Redraw the frame, mask, handles and size badge whenever the shape changes.
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !ready) return;
+    // No overlay while a style is (re)loading; style.load bumps styleGen.
+    if (!map || !ready || !map.getSource("frame")) return;
     const ring = drawing ? [] : shapeLngLatRing(shape);
     (map.getSource("frame") as GeoJSONSource).setData(
       ring.length
@@ -731,7 +1054,7 @@ export function MapPicker({
               : `${formatMeters(shape.size)} ${shape.kind === "circle" ? "across" : "wide"}`;
       }
     }
-  }, [shape, ready, drawing, locked, grab, renderDraft, renderHandles, checkOffscreen]);
+  }, [shape, ready, styleGen, drawing, locked, grab, renderDraft, renderHandles, checkOffscreen]);
 
   // After the frame grows, shrinks, turns or changes shape, pull the camera
   // back only if part of it ended up hidden. Waits for drags to finish.
@@ -782,12 +1105,36 @@ export function MapPicker({
     opened.current = true;
   }, [locked, ready, fitFrame]);
 
+  // Street ↔ satellite, and light ↔ dark street style: load the other style;
+  // style.load re-adds the overlay.
   useEffect(() => {
+    const was = mapboxStyle(satelliteRef.current, darkRef.current);
+    const satelliteChanged = satelliteRef.current !== satellite;
+    satelliteRef.current = satellite;
+    darkRef.current = dark;
     const map = mapRef.current;
-    if (!map || !ready) return;
-    SAT_LAYERS.forEach((id) => map.setLayoutProperty(id, "visibility", satellite ? "visible" : "none"));
-    map.setLayoutProperty("streets", "visibility", satellite ? "none" : "visible");
-  }, [satellite, ready]);
+    if (!map) return;
+    if (provider === "mapbox") {
+      const next = mapboxStyle(satellite, dark);
+      if (next === was) return;
+      map.setStyle(next, {
+        config: { [BASEMAP]: neutralConfig(map.getZoom()) },
+        localFontFamily: undefined,
+        localIdeographFontFamily: undefined,
+      });
+    } else if (!satelliteChanged) {
+      return; // the free map has one street style for both themes
+    } else if (satellite) {
+      // diff: false → a full reload, so style.load re-adds the frame overlay.
+      map.setStyle(FREE_SATELLITE_STYLE as never, { diff: false } as never);
+    } else {
+      freeStreetStyle()
+        .then((s) => {
+          if (mapRef.current === map && !satelliteRef.current) map.setStyle(s as never, { diff: false } as never);
+        })
+        .catch((err: Error) => setMapIssue(`Couldn't load the street map: ${err.message}`));
+    }
+  }, [satellite, dark, provider]);
 
   /** Search result: the frame moves to the place and the camera follows. */
   function flyToHit(hit: SearchHit) {
@@ -828,52 +1175,108 @@ export function MapPicker({
   const mPerMm = shape.size / PRINT_MM;
 
   return (
-    <div className="relative h-full w-full overflow-hidden max-md:[&_.maplibregl-ctrl-top-right]:hidden [&_.maplibregl-ctrl-top-right]:mr-1 [&_.maplibregl-ctrl-top-right]:mt-1">
-      {/* maplibre's own CSS forces `position: relative` on the container,
+    <div className="relative h-full w-full overflow-hidden max-md:[&_.mapboxgl-ctrl-top-right]:hidden [&_.mapboxgl-ctrl-top-right]:mr-1 [&_.mapboxgl-ctrl-top-right]:mt-1">
+      {/* Mapbox's own CSS forces `position: relative` on the container,
           so it fills an absolutely positioned wrapper instead. */}
       <div className="absolute inset-0">
         <div ref={containerRef} className="h-full w-full" />
       </div>
 
-      {/* Search + basemap */}
+      {/* Search + basemap + quick-start cities */}
       {!locked && (
-        <div className="absolute left-4 right-4 top-4 z-10 flex items-start gap-2 md:right-auto md:w-[460px]">
-          <PlaceSearch onPick={flyToHit} getBias={getBias} />
-          <button
-            type="button"
-            onClick={() => setSatellite((s) => !s)}
-            title={satellite ? "Switch to street map" : "Switch to satellite"}
-            className="flex h-12 shrink-0 items-center gap-1.5 rounded-2xl border border-white/15 bg-black/70 px-3 font-mono text-[10px] font-bold uppercase tracking-wider text-white backdrop-blur-xl transition-colors hover:bg-black/85"
-          >
-            <Layers size={15} />
-            <span className="hidden sm:inline">{satellite ? "Map" : "Satellite"}</span>
-          </button>
-          <button
-            type="button"
-            onClick={locateMe}
-            title="Move the frame to my location"
-            className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-white/15 bg-black/70 text-white backdrop-blur-xl transition-colors hover:bg-black/85"
-          >
-            <LocateFixed size={16} />
-          </button>
+        <div className="absolute left-4 right-4 top-4 z-10 flex flex-col gap-2 md:right-auto md:w-[500px]">
+          <div className="flex items-start gap-2">
+            <PlaceSearch onPick={flyToHit} getBias={getBias} />
+            {(
+              <button
+                type="button"
+                onClick={() => setSatellite((s) => !s)}
+                title={satellite ? "Switch to street map" : "Switch to satellite"}
+                className="float-panel flex h-12 shrink-0 items-center gap-1.5 rounded-2xl px-3 text-[12.5px] text-cream/80 transition-colors hover:text-cream"
+              >
+                <Layers size={15} />
+                <span className="hidden sm:inline">{satellite ? "Map" : "Satellite"}</span>
+              </button>
+            )}
+            {CAN_LOCATE && (
+              <button
+                type="button"
+                onClick={locateMe}
+                title="Move the frame to my location"
+                aria-label="Use my location"
+                className="float-panel flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl text-cream/80 transition-colors hover:text-cream"
+              >
+                <LocateFixed size={16} />
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 overflow-x-auto [scrollbar-width:none]">
+            <span className="float-panel shrink-0 rounded-full px-2.5 py-1.5 text-[11.5px] text-cream/55">Try</span>
+            {PRESET_CITIES.map((c) => (
+              <button
+                key={c.name}
+                type="button"
+                onClick={() => flyToHit({ id: `preset-${c.name}`, title: c.name, subtitle: c.spot, center: c.center })}
+                title={`${c.spot}, ${c.name}`}
+                className="float-panel shrink-0 whitespace-nowrap rounded-full px-3 py-1.5 text-[12px] text-cream/85 transition-colors hover:border-[var(--accent)] hover:text-[var(--accent-text)]"
+              >
+                {c.name}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Map setup / Mapbox problems: never a silent blank map. */}
+      {mapIssue && (
+        <div
+          role="alert"
+          className="float-panel absolute left-1/2 top-[170px] z-10 flex w-[min(440px,calc(100%-32px))] -translate-x-1/2 items-start gap-3 rounded-2xl p-4"
+        >
+          <div className="min-w-0 flex-1">
+            <p className="m-0 text-[13px] font-medium text-cream">
+              {MAPBOX_TOKEN ? "The map couldn't fully load" : "The map isn't set up yet"}
+            </p>
+            <p className="m-0 mt-1 text-[12px] leading-[1.5] text-cream/60">
+              {(process.env.NODE_ENV !== "production")
+                ? `${mapIssue}. See "Map setup" in the README.`
+                : "Please refresh the page or try again later."}
+            </p>
+            {!(process.env.NODE_ENV !== "production") && (
+              // The technical reason, so a screenshot is enough to diagnose it.
+              <p className="m-0 mt-1.5 max-h-48 select-text overflow-y-auto whitespace-pre-line break-all font-mono text-[10.5px] leading-[1.4] text-cream/40">
+                {mapIssue}
+              </p>
+            )}
+          </div>
+          {MAPBOX_TOKEN && (
+            <button
+              type="button"
+              onClick={() => setMapIssue(null)}
+              aria-label="Dismiss"
+              className="shrink-0 text-cream/40 hover:text-cream"
+            >
+              <X size={15} />
+            </button>
+          )}
         </div>
       )}
 
       {/* The frame is pinned to the ground — say so when it scrolls away. */}
       {!locked && offscreen && !drawing && (
-        <div className="absolute left-1/2 top-[76px] z-10 flex -translate-x-1/2 items-center gap-1 rounded-full border border-white/15 bg-black/80 p-1 pl-3.5 text-white shadow-[0_10px_30px_rgba(0,0,0,0.4)] backdrop-blur-xl">
-          <span className="mr-1 whitespace-nowrap text-[12px] text-white/75">Frame is out of view</span>
+        <div className="float-panel absolute left-1/2 top-[124px] z-10 flex -translate-x-1/2 items-center gap-1 rounded-full p-1 pl-3.5 text-cream">
+          <span className="mr-1 whitespace-nowrap text-[12px] text-cream/70">Frame is out of view</span>
           <button
             type="button"
             onClick={() => fitFrame()}
-            className="flex items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-[12px] text-white/85 transition-colors hover:bg-white/10"
+            className="flex items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-[12px] text-cream/80 transition-colors hover:bg-cream/[0.06]"
           >
             <Scan size={13} /> Show it
           </button>
           <button
             type="button"
             onClick={moveHere}
-            className="flex items-center gap-1.5 whitespace-nowrap rounded-full bg-white px-3 py-1.5 text-[12px] font-medium text-black transition-transform hover:scale-[1.03]"
+            className="btn-primary flex items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-[12px]"
           >
             <Crosshair size={13} /> Move here
           </button>
@@ -884,7 +1287,7 @@ export function MapPicker({
       {!locked && (
         <div
           ref={panelRef}
-          className="absolute bottom-6 left-1/2 z-10 w-[min(760px,calc(100%-32px))] -translate-x-1/2 rounded-2xl border border-cream/[0.14] bg-panel/95 p-4 shadow-[0_20px_60px_rgba(0,0,0,0.45)] backdrop-blur-xl md:bottom-8"
+          className="float-panel absolute bottom-6 left-1/2 z-10 w-[min(760px,calc(100%-32px))] -translate-x-1/2 rounded-2xl p-4 md:bottom-8"
         >
           <div className="mb-3 flex items-center justify-between gap-3">
             <div className="flex min-w-0 gap-1 overflow-x-auto rounded-full border border-cream/[0.14] p-1 [scrollbar-width:none]">
@@ -898,7 +1301,7 @@ export function MapPicker({
                     aria-pressed={on}
                     onClick={() => pickShape(kind)}
                     className={`flex shrink-0 items-center justify-center gap-1.5 rounded-full px-2.5 py-[7px] text-[11.5px] transition-colors duration-200 ${
-                      on ? "bg-cream font-medium text-[var(--color-base)]" : "text-cream/60 hover:text-cream"
+                      on ? "seg-on font-medium" : "text-cream/60 hover:text-cream"
                     }`}
                   >
                     <Icon size={13} />
@@ -928,7 +1331,7 @@ export function MapPicker({
                     ? `Click the map to place corner ${draftCount + 1}`
                     : "Click the first point or press Enter to finish"}
                 </p>
-                <p className="m-0 mt-0.5 font-mono text-[9.5px] uppercase tracking-[0.14em] text-cream/45">
+                <p className="m-0 mt-0.5 text-[11.5px] text-cream/50">
                   {draftCount} point{draftCount === 1 ? "" : "s"} · Backspace undoes · Esc cancels
                 </p>
               </div>
@@ -952,7 +1355,7 @@ export function MapPicker({
                   type="button"
                   onClick={finishDrawing}
                   disabled={draftCount < 3}
-                  className="rounded-full bg-cream px-4 py-2 text-[12.5px] text-[var(--color-base)] disabled:opacity-40"
+                  className="rounded-full btn-primary px-4 py-2 text-[12.5px] disabled:opacity-40"
                 >
                   Done
                 </button>
@@ -1000,7 +1403,7 @@ export function MapPicker({
 
               <div className="mt-3 flex items-center justify-between gap-3 border-t border-cream/[0.09] pt-3">
                 <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[9.5px] uppercase tracking-[0.12em] text-cream/50">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-cream/55">
                     <span className="flex items-center gap-1 whitespace-nowrap">
                       <Move size={11} />
                       <span className="sm:hidden">Drag the grip to move</span>
@@ -1019,18 +1422,18 @@ export function MapPicker({
                       </>
                     )}
                   </div>
-                  <p className="m-0 mt-1 hidden font-mono text-[9.5px] uppercase tracking-[0.12em] text-cream/35 sm:block">
+                  <p className="m-0 mt-1 hidden text-[11.5px] text-cream/40 sm:block">
                     {PRINT_MM / 10} cm print · 1 mm ≈ {mPerMm < 10 ? mPerMm.toFixed(1) : Math.round(mPerMm)} m
-                    {shape.size > 1200 && <span className="text-[var(--accent)]"> · large areas take longer</span>}
+                    {shape.size > 1200 && <span className="text-[var(--accent-text)]"> · large areas take longer</span>}
                   </p>
                 </div>
                 <button
                   type="button"
                   disabled={busy || !!issue}
                   onClick={onConfirm}
-                  className="shrink-0 rounded-full bg-cream px-5 py-[10px] text-[13px] font-medium text-[var(--color-base)] transition-transform duration-300 hover:scale-[1.03] disabled:opacity-50"
+                  className="shrink-0 rounded-full btn-primary px-5 py-[10px] text-[13px] transition-transform duration-300 hover:scale-[1.03] disabled:opacity-50"
                 >
-                  Select this area →
+                  Use this area
                 </button>
               </div>
             </>
@@ -1041,40 +1444,8 @@ export function MapPicker({
   );
 }
 
-function emptyFc(): maplibregl.GeoJSONSourceSpecification["data"] {
+function emptyFc(): GeoJSON.FeatureCollection {
   return { type: "FeatureCollection", features: [] };
-}
-
-type MapboxFeature = {
-  id?: string;
-  geometry: { coordinates: [number, number] };
-  properties: {
-    mapbox_id?: string;
-    name?: string;
-    full_address?: string;
-    place_formatted?: string;
-    bbox?: [number, number, number, number]; // w, s, e, n
-  };
-};
-
-/** Mapbox Search Box — unlike Geocoding v6 it knows landmarks and businesses (POIs). */
-async function mapboxSearch(query: string, bias: LngLat | null, signal: AbortSignal): Promise<SearchHit[]> {
-  const params = new URLSearchParams({ q: query, limit: "6", language: "en", access_token: MAPBOX_TOKEN! });
-  if (bias) params.set("proximity", `${bias[0]},${bias[1]}`);
-  const res = await fetch(`https://api.mapbox.com/search/searchbox/v1/forward?${params}`, { signal });
-  if (!res.ok) throw new Error(`Mapbox search ${res.status}`);
-  const json = (await res.json()) as { features?: MapboxFeature[] };
-  return (json.features ?? []).map((f, i) => {
-    const p = f.properties;
-    const bb = p.bbox;
-    return {
-      id: `mb-${p.mapbox_id ?? f.id ?? i}`,
-      title: p.name || p.full_address || "Unnamed place",
-      subtitle: p.place_formatted || p.full_address || "",
-      center: f.geometry.coordinates,
-      extent: bb ? [bb[0], bb[3], bb[2], bb[1]] : undefined,
-    };
-  });
 }
 
 async function photonSearch(query: string, bias: LngLat | null, signal: AbortSignal): Promise<SearchHit[]> {
@@ -1094,29 +1465,21 @@ async function photonSearch(query: string, bias: LngLat | null, signal: AbortSig
   });
 }
 
-/** Place search, ranked near the current view like Google Maps. With a Mapbox
- *  token, Mapbox and Photon (OSM) run side by side and their results are
- *  interleaved — each finds places the other misses, and either may be down. */
+/** Place search (Photon, OpenStreetMap data), ranked near the current view. */
 async function geocode(query: string, bias: LngLat | null, signal: AbortSignal): Promise<SearchHit[]> {
-  const sources = [photonSearch(query, bias, signal)];
-  if (MAPBOX_TOKEN) sources.unshift(mapboxSearch(query, bias, signal));
-  const lists = (await Promise.allSettled(sources)).map((r) => (r.status === "fulfilled" ? r.value : []));
-  if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-
   const out: SearchHit[] = [];
-  const same = (a: SearchHit, b: SearchHit) =>
-    a.title.toLowerCase() === b.title.toLowerCase() &&
-    Math.abs(a.center[0] - b.center[0]) < 0.01 &&
-    Math.abs(a.center[1] - b.center[1]) < 0.01;
-  for (let i = 0; out.length < 8 && lists.some((l) => i < l.length); i++) {
-    for (const l of lists) {
-      const hit = l[i];
-      if (!hit) continue;
-      const dup = out.find((h) => same(h, hit));
-      // Keep one entry per place, preferring the one that knows its extent.
-      if (dup) dup.extent ??= hit.extent;
-      else out.push(hit);
-    }
+  // OSM often has the same place twice (e.g. a node and an area): keep one,
+  // preferring the entry that knows its extent.
+  for (const hit of await photonSearch(query, bias, signal)) {
+    const dup = out.find(
+      (h) =>
+        h.title.toLowerCase() === hit.title.toLowerCase() &&
+        h.subtitle === hit.subtitle &&
+        Math.abs(h.center[0] - hit.center[0]) < 0.01 &&
+        Math.abs(h.center[1] - hit.center[1]) < 0.01
+    );
+    if (dup) dup.extent ??= hit.extent;
+    else out.push(hit);
   }
   return out.slice(0, 8);
 }
@@ -1170,8 +1533,8 @@ function PlaceSearch({ onPick, getBias }: { onPick: (hit: SearchHit) => void; ge
 
   return (
     <div className="relative min-w-0 flex-1">
-      <div className="flex h-12 items-center gap-2 rounded-2xl border border-white/15 bg-black/70 px-3.5 text-white shadow-[0_10px_30px_rgba(0,0,0,0.35)] backdrop-blur-xl focus-within:border-[var(--accent)]">
-        <Search size={16} className="shrink-0 text-white/60" />
+      <div className="float-panel flex h-12 items-center gap-2 rounded-2xl px-3.5 text-cream focus-within:!border-[var(--accent)]">
+        <Search size={16} className="shrink-0 text-cream/45" />
         <input
           value={q}
           onChange={(e) => {
@@ -1193,18 +1556,18 @@ function PlaceSearch({ onPick, getBias }: { onPick: (hit: SearchHit) => void; ge
               setOpen(false);
             }
           }}
-          placeholder="Search a place, landmark or lat, lng"
-          className="min-w-0 flex-1 bg-transparent text-[14px] text-white outline-none placeholder:text-white/45"
+          placeholder="Search a city, landmark or address"
+          className="min-w-0 flex-1 bg-transparent text-[14px] text-cream outline-none placeholder:text-cream/40"
         />
-        {loading && <span className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-white/20 border-t-[var(--accent)]" />}
+        {loading && <span className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-cream/15 border-t-[var(--accent)]" />}
         {q && !loading && (
-          <button type="button" onClick={() => { setQ(""); setHits([]); }} className="shrink-0 text-white/50 hover:text-white">
+          <button type="button" onClick={() => { setQ(""); setHits([]); }} aria-label="Clear search" className="shrink-0 text-cream/40 hover:text-cream">
             <X size={15} />
           </button>
         )}
       </div>
       {open && hits.length > 0 && (
-        <ul className="absolute left-0 right-0 top-[calc(100%+6px)] z-20 m-0 list-none overflow-hidden rounded-2xl border border-white/15 bg-black/85 p-1 text-white shadow-[0_20px_50px_rgba(0,0,0,0.5)] backdrop-blur-xl">
+        <ul className="float-panel absolute left-0 right-0 top-[calc(100%+6px)] z-20 m-0 list-none overflow-hidden rounded-2xl p-1 text-cream">
           {hits.map((h, i) => (
             <li key={h.id}>
               <button
@@ -1212,11 +1575,11 @@ function PlaceSearch({ onPick, getBias }: { onPick: (hit: SearchHit) => void; ge
                 onMouseEnter={() => setActive(i)}
                 onClick={() => pick(h)}
                 className={`flex w-full flex-col items-start rounded-xl px-3 py-2 text-left transition-colors ${
-                  i === active ? "bg-white/10" : ""
+                  i === active ? "bg-[var(--accent-soft)]" : ""
                 }`}
               >
                 <span className="text-[13.5px]">{h.title}</span>
-                {h.subtitle && <span className="font-mono text-[10px] text-white/50">{h.subtitle}</span>}
+                {h.subtitle && <span className="text-[11.5px] text-cream/50">{h.subtitle}</span>}
               </button>
             </li>
           ))}

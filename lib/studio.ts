@@ -178,6 +178,10 @@ export type CityControls = {
   hideRoads: boolean;
   hideTrees: boolean;
   hideGrass: boolean;
+  /** Explore World: road kinds (lib/explore/roads.ts) hidden one by one in "Hide layers". */
+  hiddenRoadKinds: string[];
+  /** Explore World: keep only the main road network (motorways + main roads). */
+  optimizeRoads: boolean;
   // Revit sub-foundation frame layer controls
   enableRevit: boolean;
   revitHeight: number; // frame height/thickness (% scale)
@@ -202,6 +206,8 @@ export const CITY_DEFAULTS: CityControls = {
   hideRoads: false,
   hideTrees: false,
   hideGrass: false,
+  hiddenRoadKinds: [],
+  optimizeRoads: false,
   enableRevit: false,
   revitHeight: 50,
   revitWidth: 95,
@@ -211,4 +217,29 @@ export const CITY_DEFAULTS: CityControls = {
   enableColors: false,
   layerColors: {},
 };
+
+/**
+ * Explore World "Edit buildings": changes to one building, on top of the layer sliders.
+ * Buildings are told apart by their ground anchor (see buildModel's `_anchor`).
+ */
+export type BuildingEdit = {
+  /** Footprint and height together, % */
+  size: number;
+  /** Extra height on top of `size`, % */
+  height: number;
+  /** Own colour, or null to follow its layer */
+  color: string | null;
+  /** Move across the ground, in the model's own units (the building follows the terrain) */
+  dx: number;
+  dz: number;
+  /** Taken out of the model (hidden in the view and left out of the download) */
+  removed: boolean;
+};
+
+export const BUILDING_EDIT_DEFAULT: BuildingEdit = { size: 100, height: 100, color: null, dx: 0, dz: 0, removed: false };
+
+export type BuildingEdits = Record<string, BuildingEdit>;
+
+export const isDefaultEdit = (e: BuildingEdit) =>
+  e.size === 100 && e.height === 100 && e.color === null && e.dx === 0 && e.dz === 0 && !e.removed;
 

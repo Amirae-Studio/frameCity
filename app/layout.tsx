@@ -2,6 +2,16 @@ import type { Metadata } from "next";
 import { Cormorant_Garamond, Instrument_Sans, Space_Mono } from "next/font/google";
 import { Analytics } from "@vercel/analytics/next";
 import { ThemeProvider } from "@/lib/theme";
+// Frame label fonts (Latin only). Each file downloads only when a frame label uses that font.
+import "@fontsource/playfair-display/latin-700.css";
+import "@fontsource/cinzel/latin-700.css";
+import "@fontsource/bebas-neue/latin-400.css";
+import "@fontsource/oswald/latin-700.css";
+import "@fontsource/dancing-script/latin-700.css";
+import "@fontsource/pacifico/latin-400.css";
+import "@fontsource/lobster/latin-400.css";
+import "@fontsource/permanent-marker/latin-400.css";
+import "@fontsource/orbitron/latin-700.css";
 import "./globals.css";
 
 const cormorant = Cormorant_Garamond({
