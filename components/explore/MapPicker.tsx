@@ -84,16 +84,16 @@ import { useTheme } from "@/lib/theme";
  * country, state or sea names. Standard's own switches enforce it below, on
  * top of whatever the Studio style says.
  */
-const MAPBOX_TOKEN: string | undefined = process.env.NEXT_PUBLIC_MAPBOX_TOKEN || undefined;
+const MAPBOX_TOKEN: string | undefined = process.env.MAPBOX_TOKEN || undefined;
 
 /** Accepts "user/styleId" or a "mapbox://styles/user/styleId" URL. */
 function styleUrl(v?: string) {
   const id = v?.trim().replace(/^mapbox:\/\/styles\//, "").replace(/\/$/, "");
   return id ? `mapbox://styles/${id}` : undefined;
 }
-const STREET_STYLE = styleUrl(process.env.NEXT_PUBLIC_MAPBOX_STREET_STYLE) ?? "mapbox://styles/mapbox/standard";
+const STREET_STYLE = styleUrl(process.env.MAPBOX_STREET_STYLE) ?? "mapbox://styles/mapbox/standard";
 /** Street style used in dark mode; falls back to the light one when unset. */
-const STREET_STYLE_DARK = styleUrl(process.env.NEXT_PUBLIC_MAPBOX_STREET_STYLE_DARK) ?? STREET_STYLE;
+const STREET_STYLE_DARK = styleUrl(process.env.MAPBOX_STREET_STYLE_DARK) ?? STREET_STYLE;
 const SATELLITE_STYLE =
   styleUrl(process.env.NEXT_PUBLIC_MAPBOX_SATELLITE_STYLE) ?? "mapbox://styles/mapbox/standard-satellite";
 /** The Mapbox style for a view: satellite, or the street style for the theme. */
