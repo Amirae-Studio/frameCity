@@ -4,6 +4,7 @@ import { useMemo, type ReactNode } from "react";
 import { Check, Download, Loader2, TriangleAlert } from "lucide-react";
 import Scrubber from "../ui/Scrubber";
 import SegmentedToggle from "../ui/Switch";
+import { FrameTextsEditor } from "./FrameTextsEditor";
 import { fitScale, type Printer } from "@/lib/studio";
 import {
   FONT_LABELS,
@@ -90,12 +91,10 @@ export function FramePanel({
   const [bw, bd, bh] = printer.bed;
   const fits = size ? fitScale(printer, size.w, size.d, size.h) >= 0.999 : true;
   const hangerOk = opts.border >= MIN_HANGER_BORDER && opts.depth >= 10;
-  const sameColor = opts.labelColor.toLowerCase() === opts.color.toLowerCase();
   // Two colours need a prime tower on the frame's plate. An open window has
   // room for it; a solid back leaves only the side margins.
   const towerCramped =
-    !!opts.label.trim() &&
-    !sameColor &&
+    opts.texts.some((t) => t.text.trim() && t.color.toLowerCase() !== opts.color.toLowerCase()) &&
     opts.back === "solid" &&
     !!size &&
     Math.max(bw - size.w, bd - size.d) / 2 < 30;
@@ -149,7 +148,13 @@ export function FramePanel({
             <button
               key={s.name}
               type="button"
-              onClick={() => onOpts(s.opts)}
+              // A look also restyles the texts already on the frame.
+              onClick={() =>
+                onOpts({
+                  ...s.opts,
+                  texts: opts.texts.map((t) => ({ ...t, color: s.opts.labelColor ?? t.color, font: s.opts.labelFont ?? t.font })),
+                })
+              }
               className="rounded-xl border border-cream/[0.12] px-3 py-2 text-left transition-colors hover:border-cream/35 hover:bg-cream/[0.04]"
             >
               <span className="flex items-center gap-2 text-[12.5px]">
@@ -276,62 +281,32 @@ export function FramePanel({
         )}
       </Section>
 
-      <Section label="Nameplate">
-        <SegmentedToggle
-          label="Text on bottom rail"
-          checked={!!opts.label}
-          onCheckedChange={(v) => onOpts({ label: v ? defaultLabel : "" })}
+      <Section label="Texts">
+        <FrameTextsEditor
+          texts={opts.texts}
+          onChange={(texts) => onOpts({ texts })}
+          fonts={(Object.keys(FONT_LABELS) as LabelFont[]).map((f) => ({
+            key: f,
+            label: FONT_LABELS[f],
+            family: f === "serif" ? "Georgia, serif" : f === "mono" ? "Menlo, monospace" : undefined,
+            weight: 700,
+          }))}
+          defaultText={defaultLabel}
+          defaultColor={opts.labelColor}
+          defaultFont={opts.labelFont}
+          autoSize={autoLabelSize(opts)}
+          maxSize={maxLabelSize(opts)}
+          frameColor={opts.color}
+          swatches={(value, onPick) => <Swatches value={value} onPick={onPick} />}
         />
-        {!!opts.label && (
-          <>
-            <input
-              value={opts.label}
-              maxLength={40}
-              onChange={(e) => onOpts({ label: e.target.value || " " })}
-              className="rounded-[10px] border border-cream/[0.14] bg-transparent px-3 py-2 text-[13px] text-cream outline-none focus:border-[var(--accent)]"
-              placeholder="Paris · 2026"
-            />
-            <Scrubber
-              label="Letter height (mm)"
-              value={Math.round((opts.labelSize > 0 ? Math.min(opts.labelSize, maxLabelSize(opts)) : autoLabelSize(opts)) * 2) / 2}
-              min={2}
-              max={Math.floor(maxLabelSize(opts) * 2) / 2}
-              step={0.5}
-              decimals={1}
-              onValueChange={(v) => onOpts({ labelSize: v })}
-            />
-            <div className="grid grid-cols-3 gap-1 rounded-full border border-cream/[0.14] p-1">
-              {(Object.keys(FONT_LABELS) as LabelFont[]).map((f) => (
-                <button
-                  key={f}
-                  type="button"
-                  onClick={() => onOpts({ labelFont: f })}
-                  className={`rounded-full py-[5px] text-[11.5px] transition-colors ${
-                    opts.labelFont === f ? "bg-cream font-medium text-[var(--color-base)]" : "text-cream/55 hover:text-cream"
-                  }`}
-                  style={{ fontFamily: f === "serif" ? "Georgia, serif" : f === "mono" ? "Menlo, monospace" : undefined }}
-                >
-                  {FONT_LABELS[f]}
-                </button>
-              ))}
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="font-mono text-[9.5px] uppercase tracking-[0.14em] text-cream/45">Text colour</span>
-              <span className="font-mono text-[9.5px] text-cream/35">
-                {sameColor ? "Same as frame — pick another to stand out" : "Prints as a 2nd colour"}
-              </span>
-            </div>
-            <Swatches value={opts.labelColor} onPick={(hex) => onOpts({ labelColor: hex })} />
-            {towerCramped && (
-              <p className="m-0 rounded-lg border border-[#e07a5f]/40 bg-[#e07a5f]/[0.07] p-2.5 text-[11.5px] leading-snug text-cream/80">
-                A solid back leaves no room on the {printer.name} bed for the prime tower a 2nd colour needs. Use{" "}
-                <button type="button" onClick={() => onOpts({ back: "open" })} className="underline underline-offset-2">
-                  Open window
-                </button>
-                , the frame colour for the text, or turn off the prime tower in Bambu Studio.
-              </p>
-            )}
-          </>
+        {towerCramped && (
+          <p className="m-0 rounded-lg border border-[#e07a5f]/40 bg-[#e07a5f]/[0.07] p-2.5 text-[11.5px] leading-snug text-cream/80">
+            A solid back leaves no room on the {printer.name} bed for the prime tower a 2nd colour needs. Use{" "}
+            <button type="button" onClick={() => onOpts({ back: "open" })} className="underline underline-offset-2">
+              Open window
+            </button>
+            , the frame colour for the text, or turn off the prime tower in Bambu Studio.
+          </p>
         )}
       </Section>
 
@@ -351,7 +326,7 @@ export function FramePanel({
         />
         <button
           type="button"
-          onClick={() => onOpts({ ...FRAME_DEFAULTS, label: opts.label, labelColor: opts.labelColor })}
+          onClick={() => onOpts({ ...FRAME_DEFAULTS, texts: opts.texts, labelColor: opts.labelColor })}
           className="self-start font-mono text-[10px] uppercase tracking-[0.14em] text-cream/40 hover:text-cream"
         >
           ↺ Reset frame

@@ -9,12 +9,11 @@ import {
   ImagePlus,
   Loader2,
   SlidersHorizontal,
-  Trash2,
   TriangleAlert,
-  Type,
 } from "lucide-react";
 import Scrubber from "../ui/Scrubber";
 import SegmentedToggle from "../ui/Switch";
+import { FrameTextsEditor } from "./FrameTextsEditor";
 import { Step, SubSection } from "../ui/Step";
 import { fitScale, type Printer } from "@/lib/studio";
 import {
@@ -160,17 +159,14 @@ export function ExploreFramePanel({
   const [bw, bd] = printer.bed;
   const fits = size ? fitScale(printer, size.w, size.d, size.h) >= 0.999 : true;
   const hangerOk = opts.border >= MIN_HANGER_BORDER && opts.depth >= 10;
-  const hasText = !!opts.label.trim();
-  const sameColor = opts.labelColor.toLowerCase() === opts.color.toLowerCase();
   // Two colours need a prime tower on the frame's plate. An open window has
   // room for it; a solid back leaves only the side margins.
   const towerCramped =
-    hasText && !sameColor && opts.back === "solid" && !!size && Math.max(bw - size.w, bd - size.d) / 2 < 30;
+    opts.texts.some((t) => t.text.trim() && t.color.toLowerCase() !== opts.color.toLowerCase()) &&
+    opts.back === "solid" && !!size && Math.max(bw - size.w, bd - size.d) / 2 < 30;
   const activeStyle = STYLES.find((s) =>
     (Object.keys(s.opts) as (keyof FrameOptions)[]).every((k) => opts[k] === s.opts[k])
   );
-  const textSize =
-    Math.round((opts.labelSize > 0 ? Math.min(opts.labelSize, maxLabelSize(opts)) : autoLabelSize(opts)) * 2) / 2;
 
   return (
     <div className="flex flex-col gap-5">
@@ -231,7 +227,15 @@ export function ExploreFramePanel({
                 key={s.name}
                 type="button"
                 aria-pressed={on}
-                onClick={() => choose(() => onOpts(s.opts))}
+                // A look also restyles the texts already on the frame.
+                onClick={() =>
+                  choose(() =>
+                    onOpts({
+                      ...s.opts,
+                      texts: opts.texts.map((t) => ({ ...t, color: s.opts.labelColor ?? t.color, font: s.opts.labelFont ?? t.font })),
+                    })
+                  )
+                }
                 title={s.name}
                 className={`relative flex items-center gap-2.5 rounded-xl border p-2 text-left transition-colors ${
                   on ? "seg-on border-transparent" : "border-cream/[0.12] hover:border-cream/35 hover:bg-cream/[0.04]"
@@ -344,121 +348,33 @@ export function ExploreFramePanel({
         <Swatches value={opts.color} onPick={(hex) => onOpts({ color: hex })} />
       </Step>
 
-      {/* 4 · Text */}
-      <Step n={4} title="Add text" hint="optional">
-        {!hasText ? (
-          <button
-            type="button"
-            onClick={() => onOpts({ label: defaultLabel || "My city" })}
-            className="flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-cream/30 py-3 text-[13px] text-cream/75 transition-colors hover:border-[var(--accent)] hover:text-[var(--accent-text)]"
-          >
-            <Type size={15} />
-            Add a name or date to the bottom of the frame
-          </button>
-        ) : (
-          <div className="flex flex-col gap-3">
-            {/* Live preview: the bottom rail with the text on it */}
-            <div
-              className="flex h-12 items-center justify-center overflow-hidden rounded-lg border border-black/15 px-3"
-              style={{ background: opts.color }}
-              aria-label="Text preview"
-            >
-              <span
-                className="truncate text-[17px]"
-                style={{ color: opts.labelColor, fontFamily: fontStack(opts.labelFont), fontWeight: fontWeight(opts.labelFont) }}
-              >
-                {opts.label}
-              </span>
-            </div>
-
-            <label className="flex flex-col gap-1.5">
-              <span className="text-[11.5px] text-cream/60">Your text</span>
-              <div className="flex items-center gap-2">
-                <input
-                  value={opts.label}
-                  maxLength={40}
-                  autoFocus
-                  onChange={(e) => onOpts({ label: e.target.value || " " })}
-                  className="min-w-0 flex-1 rounded-[10px] border border-cream/[0.18] bg-transparent px-3 py-2 text-[13px] text-cream outline-none focus:border-[var(--accent)]"
-                  placeholder="Paris · 2026"
-                />
-                <span className="font-mono text-[10px] text-cream/35">{opts.label.trim().length}/40</span>
-              </div>
-            </label>
-
-            <div className="flex flex-col gap-1.5">
-              <span className="flex items-center justify-between text-[11.5px] text-cream/60">
-                Font
-                <span className="text-[10.5px] text-cream/40">{FONT_LABELS[opts.labelFont]}</span>
-              </span>
-              <div className="grid grid-cols-4 gap-1.5">
-                {(Object.keys(FONT_LABELS) as LabelFont[]).map((f) => (
-                  <button
-                    key={f}
-                    type="button"
-                    aria-pressed={opts.labelFont === f}
-                    onClick={() => onOpts({ labelFont: f })}
-                    className={`flex flex-col items-center rounded-lg border py-1.5 transition-colors ${
-                      opts.labelFont === f ? "seg-on border-transparent" : "border-cream/[0.12] text-cream/65 hover:text-cream"
-                    }`}
-                  >
-                    <span
-                      className="text-[17px] leading-tight"
-                      style={{ fontFamily: fontStack(f), fontWeight: fontWeight(f) }}
-                    >
-                      Aa
-                    </span>
-                    <span className="text-[10px]">{FONT_LABELS[f]}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-1.5">
-              <span className="text-[11.5px] text-cream/60">Text size</span>
-              <Scrubber
-                label="Letter height (mm)"
-                value={textSize}
-                min={2}
-                max={Math.floor(maxLabelSize(opts) * 2) / 2}
-                step={0.5}
-                decimals={1}
-                onValueChange={(v) => onOpts({ labelSize: v })}
-              />
-            </div>
-
-            <div className="flex flex-col gap-1.5">
-              <span className="flex items-center justify-between text-[11.5px] text-cream/60">
-                Text colour
-                <span className="text-[10.5px] text-cream/40">{colorName(opts.labelColor)}</span>
-              </span>
-              <Swatches value={opts.labelColor} onPick={(hex) => onOpts({ labelColor: hex })} />
-              <p className="m-0 text-[11px] leading-snug text-cream/45">
-                {sameColor
-                  ? "Same colour as the frame — the letters will be raised but not stand out. Pick another colour to make them pop."
-                  : "The letters print in this second colour."}
-              </p>
-            </div>
-
-            {towerCramped && (
-              <p className="m-0 rounded-lg border border-[#e07a5f]/40 bg-[#e07a5f]/[0.07] p-2.5 text-[11.5px] leading-snug text-cream/80">
-                Two colours need some free space on the bed, and a solid back leaves none on the {printer.name}.{" "}
-                <button type="button" onClick={() => onOpts({ back: "open" })} className="underline underline-offset-2">
-                  Switch to an open back
-                </button>{" "}
-                or use the frame colour for the text.
-              </p>
-            )}
-
-            <button
-              type="button"
-              onClick={() => onOpts({ label: "" })}
-              className="flex items-center gap-1.5 self-start text-[11.5px] text-cream/45 hover:text-cream"
-            >
-              <Trash2 size={12} />
-              Remove text
-            </button>
-          </div>
+      {/* 4 · Texts */}
+      <Step n={4} title="Add text" hint={opts.texts.length ? `${opts.texts.length} on the frame` : "optional"}>
+        <FrameTextsEditor
+          texts={opts.texts}
+          onChange={(texts) => onOpts({ texts })}
+          fonts={(Object.keys(FONT_LABELS) as LabelFont[]).map((f) => ({
+            key: f,
+            label: FONT_LABELS[f],
+            family: fontStack(f),
+            weight: fontWeight(f),
+          }))}
+          defaultText={defaultLabel || "My city"}
+          defaultColor={opts.labelColor}
+          defaultFont={opts.labelFont}
+          autoSize={autoLabelSize(opts)}
+          maxSize={maxLabelSize(opts)}
+          frameColor={opts.color}
+          swatches={(value, onPick) => <Swatches value={value} onPick={onPick} />}
+        />
+        {towerCramped && (
+          <p className="m-0 rounded-lg border border-[#e07a5f]/40 bg-[#e07a5f]/[0.07] p-2.5 text-[11.5px] leading-snug text-cream/80">
+            Two colours need some free space on the bed, and a solid back leaves none on the {printer.name}.{" "}
+            <button type="button" onClick={() => onOpts({ back: "open" })} className="underline underline-offset-2">
+              Switch to an open back
+            </button>{" "}
+            or use the frame colour for the text.
+          </p>
         )}
       </Step>
 
@@ -585,7 +501,7 @@ export function ExploreFramePanel({
 
             <button
               type="button"
-              onClick={() => onOpts({ ...FRAME_DEFAULTS, label: opts.label, labelColor: opts.labelColor })}
+              onClick={() => onOpts({ ...FRAME_DEFAULTS, texts: opts.texts, labelColor: opts.labelColor })}
               className="self-start text-[11.5px] text-cream/45 hover:text-cream"
             >
               ↺ Reset frame to default

@@ -11,6 +11,7 @@
 // the nameplate displace the front face's vertices in Z.
 
 import * as THREE from "three";
+import { extrudePlates, layoutTexts, plateFade, type FrameText } from "./frameText";
 
 export type FrameProfile = "flat" | "chamfer" | "rounded" | "stepped" | "cove";
 export type LabelFont = "sans" | "serif" | "mono";
@@ -29,10 +30,10 @@ export type FrameOptions = {
   backThickness: number; // ledge / back panel thickness, mm
   clearance: number; // gap around the tile on each side, mm
   hanger: boolean;
-  label: string; // nameplate text on the bottom rail, "" for none
-  labelSize: number; // letter height, mm; 0 picks one to suit the rail
-  labelColor: string; // letters print as their own part in this colour
-  labelFont: LabelFont;
+  /** Lines of raised lettering, each placed on a rail by the user. */
+  texts: FrameText[];
+  labelColor: string; // the look's colour for letters (new texts start with it)
+  labelFont: LabelFont; // the look's font for letters
   color: string;
 };
 
@@ -49,8 +50,7 @@ export const FRAME_DEFAULTS: FrameOptions = {
   backThickness: 1.5,
   clearance: 0.3,
   hanger: true,
-  label: "",
-  labelSize: 0,
+  texts: [],
   labelColor: "#FFFFFF",
   labelFont: "sans",
   color: "#000000",
@@ -288,9 +288,6 @@ function ring(hw: number, hd: number, rad: number, L: Layout): THREE.Vector2[] {
 
 /* ── Nameplate ────────────────────────────────────────────────────────── */
 
-/** Letter outlines in frame millimetres, plus the box they occupy. */
-type Plate = { cx: number; cy: number; w: number; h: number; shapes: THREE.Shape[] };
-
 /** Usable band of the bottom rail for letters: [inset from outer edge, width]. */
 function labelBand(o: FrameOptions): [number, number] {
   const B = o.border, D = o.depth;
@@ -315,177 +312,12 @@ export const maxLabelSize = (o: FrameOptions) => Math.max(2, labelBand(o)[1] * 0
 /** Letter height used when the user hasn't picked one. */
 export const autoLabelSize = (o: FrameOptions) => Math.max(2, labelBand(o)[1] * 0.42);
 
-/**
- * Draws the label on a canvas and traces the ink into vector outlines
- * (marching squares at 50 % coverage), so the letters become a clean solid
- * that prints in its own colour.
- */
-function nameplate(o: FrameOptions, railY: number, maxW: number): Plate | null {
-  const text = o.label.trim();
-  if (typeof document === "undefined" || !text) return null;
-  const PX = 14; // canvas pixels per mm
-  const cap = Math.min(o.labelSize > 0 ? o.labelSize : autoLabelSize(o), maxLabelSize(o));
-  const canvas = document.createElement("canvas");
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx) return null;
-  const font = (px: number) => FONT_STACKS[o.labelFont].replace("{px}", px.toFixed(1));
-  // Cap height is roughly 0.72 of the font size for these faces.
-  let fontPx = (cap / 0.72) * PX;
-  ctx.font = font(fontPx);
-  let tw = ctx.measureText(text).width;
-  if (tw > maxW * PX) {
-    fontPx *= (maxW * PX) / tw;
-    ctx.font = font(fontPx);
-    tw = ctx.measureText(text).width;
-  }
-  const pad = 4;
-  const W = Math.ceil(tw) + pad * 2;
-  const H = Math.ceil(fontPx * 1.35) + pad * 2;
-  canvas.width = W;
-  canvas.height = H;
-  ctx.font = font(fontPx);
-  ctx.fillStyle = "#fff";
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillText(text, W / 2, H / 2 + fontPx * 0.04);
-  const data = ctx.getImageData(0, 0, W, H).data;
-  const val = (i: number, j: number) => (i < 0 || j < 0 || i >= W || j >= H ? 0 : data[(j * W + i) * 4 + 3] / 255);
-
-  const wMm = W / PX, hMm = H / PX;
-  // Pixel centre (i + 0.5, j + 0.5) → frame mm; canvas y runs down, frame y up.
-  const toMm = (x: number, y: number) => new THREE.Vector2((x + 0.5) / PX - wMm / 2, railY + hMm / 2 - (y + 0.5) / PX);
-
-  const loops = traceContours(val, W, H).map((l) => simplifyLoop(l.map(([x, y]) => toMm(x, y)), 0.01));
-  // Specks and hairline slivers (gaps a pixel wide) are far below a nozzle
-  // line, and the extruder can't cap them cleanly either.
-  const printable = (l: THREE.Vector2[]) => {
-    const area = Math.abs(THREE.ShapeUtils.area(l));
-    let perim = 0;
-    for (let i = 0; i < l.length; i++) perim += l[i].distanceTo(l[(i + 1) % l.length]);
-    return l.length >= 4 && area > 0.08 && (2 * area) / perim > 0.1;
-  };
-  const shapes = loopsToShapes(loops.filter(printable));
-  if (!shapes.length) return null;
-  return { cx: 0, cy: railY, w: wMm, h: hMm, shapes };
-}
-
-/** Closed iso-0.5 contours of a sampled field, in pixel coordinates. */
-function traceContours(v: (i: number, j: number) => number, W: number, H: number): [number, number][][] {
-  const iso = 0.5;
-  const segs = new Map<string, { to: string; p: [number, number] }>();
-  const lerp = (a: number, b: number) => (iso - a) / (b - a || 1e-9);
-
-  for (let j = -1; j < H; j++) {
-    for (let i = -1; i < W; i++) {
-      const a = v(i, j), b = v(i + 1, j), c = v(i + 1, j + 1), d = v(i, j + 1);
-      const code = (a >= iso ? 8 : 0) | (b >= iso ? 4 : 0) | (c >= iso ? 2 : 0) | (d >= iso ? 1 : 0);
-      if (code === 0 || code === 15) continue;
-      const E: Record<string, [string, [number, number]]> = {
-        T: [`h${i},${j}`, [i + lerp(a, b), j]],
-        R: [`v${i + 1},${j}`, [i + 1, j + lerp(b, c)]],
-        B: [`h${i},${j + 1}`, [i + lerp(d, c), j + 1]],
-        L: [`v${i},${j}`, [i, j + lerp(a, d)]],
-      };
-      const centre = (a + b + c + d) / 4 >= iso;
-      const pairs: Record<number, string[][]> = {
-        1: [["L", "B"]], 2: [["B", "R"]], 3: [["L", "R"]], 4: [["T", "R"]],
-        5: centre ? [["T", "L"], ["R", "B"]] : [["T", "R"], ["L", "B"]],
-        6: [["T", "B"]], 7: [["T", "L"]], 8: [["T", "L"]], 9: [["T", "B"]],
-        10: centre ? [["T", "R"], ["L", "B"]] : [["T", "L"], ["R", "B"]],
-        11: [["T", "R"]], 12: [["L", "R"]], 13: [["R", "B"]], 14: [["L", "B"]],
-      };
-      const corners: [number, number, boolean][] = [
-        [i, j, a >= iso],
-        [i + 1, j, b >= iso],
-        [i + 1, j + 1, c >= iso],
-        [i, j + 1, d >= iso],
-      ];
-      for (const [e1, e2] of pairs[code]) {
-        let [k1, p1] = E[e1], [k2, p2] = E[e2];
-        // Orient every segment with the ink on its left (positive cross), so
-        // they chain into loops. Decided from the corners, not by sampling:
-        // a corner the segment cuts off on its own (or either of a 2–2 split)
-        // tells which side is ink.
-        const dx = p2[0] - p1[0], dy = p2[1] - p1[1];
-        const side = corners.map(([cx, cy, inside]) => ({ left: dx * (cy - p1[1]) - dy * (cx - p1[0]) > 0, inside }));
-        const lefts = side.filter((c) => c.left), rights = side.filter((c) => !c.left);
-        const inkLeft = lefts.length === 1 ? lefts[0].inside : rights.length === 1 ? !rights[0].inside : lefts[0].inside;
-        if (!inkLeft) {
-          [k1, k2] = [k2, k1];
-          [p1, p2] = [p2, p1];
-        }
-        segs.set(k1, { to: k2, p: p1 });
-      }
-    }
-  }
-  const loops: [number, number][][] = [];
-  const seen = new Set<string>();
-  for (const start of segs.keys()) {
-    if (seen.has(start)) continue;
-    const loop: [number, number][] = [];
-    let k = start;
-    while (!seen.has(k) && segs.has(k)) {
-      seen.add(k);
-      const s = segs.get(k)!;
-      loop.push(s.p);
-      k = s.to;
-    }
-    if (loop.length >= 3) loops.push(loop);
-  }
-  return loops;
-}
-
-/** Drops points that sit within `tol` of the line through their neighbours. */
-function simplifyLoop(pts: THREE.Vector2[], tol: number): THREE.Vector2[] {
-  let out = pts;
-  for (let pass = 0; pass < 3; pass++) {
-    const next: THREE.Vector2[] = [];
-    for (let i = 0; i < out.length; i++) {
-      const a = next.length ? next[next.length - 1] : out[out.length - 1];
-      const b = out[i], c = out[(i + 1) % out.length];
-      const abx = c.x - a.x, aby = c.y - a.y;
-      const d = Math.abs((b.x - a.x) * aby - (b.y - a.y) * abx) / (Math.hypot(abx, aby) || 1);
-      if (d > tol || out.length - (i - next.length) <= 4) next.push(b);
-    }
-    out = next;
-  }
-  return out;
-}
-
-/** Groups outlines into shapes with holes (the counters of a, o, e…) by nesting depth. */
-function loopsToShapes(loops: THREE.Vector2[][]): THREE.Shape[] {
-  const inside = (p: THREE.Vector2, l: THREE.Vector2[]) => {
-    let c = false;
-    for (let i = 0, j = l.length - 1; i < l.length; j = i++) {
-      if (l[i].y > p.y !== l[j].y > p.y && p.x < ((l[j].x - l[i].x) * (p.y - l[i].y)) / (l[j].y - l[i].y) + l[i].x) c = !c;
-    }
-    return c;
-  };
-  const area = (l: THREE.Vector2[]) => Math.abs(THREE.ShapeUtils.area(l));
-  const info = loops.map((l, i) => ({
-    l,
-    parents: loops.map((m, k) => k).filter((k) => k !== i && inside(l[0], loops[k])),
-  }));
-  const shapes = new Map<number, THREE.Shape>();
-  info.forEach((n, i) => {
-    if (n.parents.length % 2 === 0) shapes.set(i, new THREE.Shape(n.l));
-  });
-  info.forEach((n) => {
-    if (n.parents.length % 2 === 1) {
-      // The hole belongs to the smallest outline around it.
-      const owner = n.parents.filter((k) => shapes.has(k)).sort((a, b) => area(loops[a]) - area(loops[b]))[0];
-      if (owner !== undefined) shapes.get(owner)!.holes.push(new THREE.Path(n.l));
-    }
-  });
-  return [...shapes.values()];
-}
-
-/* ── Build ────────────────────────────────────────────────────────────── */
-
 export type FrameBuild = {
   geometry: THREE.BufferGeometry;
-  /** Nameplate letters as a separate solid, for printing in a second colour. */
-  text: THREE.BufferGeometry | null;
+  /** Each text's letters as a separate solid, printed in its own colour. */
+  texts: { id: string; color: string; geometry: THREE.BufferGeometry }[];
+  /** Half width / depth of the frame, mm: texts are placed as fractions of it. */
+  half: [number, number];
   size: FrameSize;
 };
 
@@ -531,9 +363,16 @@ export async function buildFrame(tile: { w: number; d: number }, o: FrameOptions
     m: Math.max(r > 0 ? 12 : 1, Math.ceil(((Math.PI / 2) * r) / step)),
   };
 
-  // Letters sit centred on the flat band of the bottom rail.
+  // Letters sit on the flat band of the rail nearest where the user put them.
   const [bandU, bandW] = labelBand(o);
-  const plate = nameplate(o, -(hd - bandU - bandW / 2), Math.min(size.opening.w * 0.75, 2 * hw - 2 * B));
+  const plates = layoutTexts(
+    o.texts,
+    ring(hw - bandU, hd - bandU, Math.max(0, r - bandU), L),
+    ring(hw - bandU - bandW, hd - bandU - bandW, Math.max(0, r - bandU - bandW), L),
+    [hw, hd],
+    (t) => Math.min(t.size > 0 ? t.size : autoLabelSize(o), maxLabelSize(o)),
+    (font, px) => (FONT_STACKS[font as LabelFont] ?? FONT_STACKS.sans).replace("{px}", px.toFixed(1))
+  );
   const amp = o.texture === "smooth" ? 0 : Math.max(0, o.textureDepth);
 
   const pos: number[] = [];
@@ -563,12 +402,8 @@ export async function buildFrame(tile: { w: number; d: number }, o: FrameOptions
         const along = onRail ? q.x : q.y;
         const across = onRail ? dy : dx;
         let a = amp;
-        if (plate) {
-          const inX = Math.abs(q.x - plate.cx) - plate.w / 2;
-          const inY = Math.abs(q.y - plate.cy) - plate.h / 2;
-          // A smooth band under the letters keeps them readable on any texture.
-          a *= smooth(0, 1.5, Math.max(inX, inY));
-        }
+        // A smooth band under the letters keeps them readable on any texture.
+        if (plates.length) a *= plateFade(plates, q.x, q.y);
         if (a > 0) z -= a * (1 - textureHeight(o.texture, q.x, q.y, along, across, o.textureScale)) * fade;
 
       }
@@ -630,41 +465,23 @@ export async function buildFrame(tile: { w: number; d: number }, o: FrameOptions
   if (signedVolume(g) < 0) flip(g);
   g.computeVertexNormals();
 
-  // Letters run from just inside the face to LABEL_RAISE above its highest
-  // point. In Bambu Studio the frame part comes first, so it claims the
-  // buried bit and the letters print exactly on the face.
-  let text: THREE.BufferGeometry | null = null;
-  if (plate) {
-    // Face height across the letters' span of the rail, from the profile
-    // (the texture is smoothed away under them).
-    const faceZ = (u: number) => {
-      let z = -Infinity;
-      for (let i = 1; i < front.length; i++) {
-        const a = front[i - 1], b = front[i];
-        if (u < Math.min(a.u, b.u) - 1e-6 || u > Math.max(a.u, b.u) + 1e-6) continue;
-        z = Math.max(z, b.u === a.u ? Math.max(a.z, b.z) : a.z + ((b.z - a.z) * (u - a.u)) / (b.u - a.u));
-      }
-      return z;
-    };
-    let plateLo = Infinity, plateHi = -Infinity;
-    const u0 = hd - (plate.cy + plate.h / 2), u1 = hd - (plate.cy - plate.h / 2);
-    for (let k = 0; k <= 24; k++) {
-      const z = faceZ(Math.max(0, Math.min(B, u0 + ((u1 - u0) * k) / 24)));
-      plateLo = Math.min(plateLo, z);
-      plateHi = Math.max(plateHi, z);
+  // Face height under the letters, from the profile (the texture is smoothed
+  // away under them): the inset from the nearest outer edge (mitred corners).
+  const faceZ = (u: number) => {
+    let z = -Infinity;
+    for (let i = 1; i < front.length; i++) {
+      const a = front[i - 1], b = front[i];
+      if (u < Math.min(a.u, b.u) - 1e-6 || u > Math.max(a.u, b.u) + 1e-6) continue;
+      z = Math.max(z, b.u === a.u ? Math.max(a.z, b.z) : a.z + ((b.z - a.z) * (u - a.u)) / (b.u - a.u));
     }
-    const base = plateLo - 0.6;
-    const ext = new THREE.ExtrudeGeometry(plate.shapes, {
-      depth: plateHi + LABEL_RAISE - base,
-      bevelEnabled: false,
-      curveSegments: 1,
-    });
-    ext.translate(0, 0, base);
-    ext.deleteAttribute("uv");
-    ext.computeVertexNormals();
-    text = ext;
-  }
-  return { geometry: g, text, size };
+    return z;
+  };
+  const texts = extrudePlates(
+    plates,
+    (x, y) => faceZ(Math.max(0, Math.min(B, Math.min(hw - Math.abs(x), hd - Math.abs(y))))),
+    LABEL_RAISE
+  );
+  return { geometry: g, texts, size, half: [hw, hd] };
 
   /**
    * Keyhole hanger in the back of the top rail: a round entry for a screw

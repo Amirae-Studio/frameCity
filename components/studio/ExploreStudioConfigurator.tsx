@@ -33,7 +33,9 @@ import type { BuildingEditor, GizmoMode } from "./ExploreStudioScene";
 import { BuildingsPanel } from "./BuildingsPanel";
 import { exportTo3MF, collectTransformedMeshes, type ExtraPlate } from "@/lib/3mfExporter";
 import Scrubber from "../ui/Scrubber";
-import { Building2, Eye, EyeOff, Frame, MousePointerClick, Palette, Road, Ruler, Shrub, TreePine } from "lucide-react";
+import { Building2, Eye, EyeOff, Frame, MousePointerClick, Palette, Road, Ruler, Shapes, Shrub, TreePine } from "lucide-react";
+import { ShapesPanel } from "./ShapesPanel";
+import type { Marker } from "@/lib/markers";
 import { SizePanel, BED_MARGIN, type Dims, type SizeAxis } from "./SizePanel";
 import { ExploreFramePanel } from "./ExploreFramePanel";
 import { buildFrame, frameSTL, seatHeight, FRAME_DEFAULTS, type FrameBuild, type FrameOptions } from "@/lib/explore/frame";
@@ -126,6 +128,12 @@ export function ExploreStudioConfigurator({
   // Picture frame for the model
   const [frameOn, setFrameOn] = useState(false);
   const [frameOpts, setFrameOpts] = useState<FrameOptions>(FRAME_DEFAULTS);
+
+  // Shapes on the model (Edit Buildings › Shapes): hearts, stars, the user's SVGs.
+  const [markers, setMarkers] = useState<Marker[]>([]);
+  const [selectedMarker, setSelectedMarker] = useState<string | null>(null);
+  /** Edit Buildings has two tools: change buildings, or place shapes. */
+  const [editTool, setEditTool] = useState<"buildings" | "shapes">("buildings");
   const [frame, setFrame] = useState<FrameBuild | null>(null);
   const [frameBusy, setFrameBusy] = useState(false);
   const [frameDownload, setFrameDownload] = useState<"stl" | "3mf" | null>(null);
@@ -281,11 +289,11 @@ export function ExploreStudioConfigurator({
 
   // Leaving the tab ends editing (the selection glow shouldn't reach the export cover).
   useEffect(() => {
-    if (activeTab !== "buildings") {
+    if (activeTab !== "buildings" || editTool !== "buildings") {
       setEditBuildings(false);
       setSelectedBuildings([]);
     }
-  }, [activeTab]);
+  }, [activeTab, editTool]);
 
   useEffect(() => {
     if (
@@ -307,6 +315,8 @@ export function ExploreStudioConfigurator({
     if (!sameModel) {
       setCityCtl({ ...CITY_DEFAULTS, ...initialControls });
       setBuildingEdits({});
+      setMarkers([]);
+      setSelectedMarker(null);
       setSelectedBuildings([]);
     }
 
@@ -409,7 +419,7 @@ export function ExploreStudioConfigurator({
       name: "Frame",
       geometry: f.geometry,
       color: frameOpts.color,
-      parts: f.text ? [{ name: "Frame text", geometry: f.text, color: frameOpts.labelColor }] : [],
+      parts: f.texts.map((t, i) => ({ name: f.texts.length > 1 ? `Frame text ${i + 1}` : "Frame text", geometry: t.geometry, color: t.color })),
       opening: f.size.window ? [f.size.window.w, f.size.window.d] : undefined,
     };
   }
@@ -507,7 +517,7 @@ export function ExploreStudioConfigurator({
     setFrameDownload(format);
     const size = `${Math.round(frame.size.w)} × ${Math.round(frame.size.d)} mm`;
     try {
-      const geoms = frame.text ? [frame.geometry, frame.text] : [frame.geometry];
+      const geoms = [frame.geometry, ...frame.texts.map((t) => t.geometry)];
       const blob =
         format === "stl"
           ? await frameSTL(geoms)
@@ -801,6 +811,13 @@ export function ExploreStudioConfigurator({
             files={modelFiles}
             cityControls={cityCtl}
             buildings={buildingEditor}
+            markers={{
+              items: markers,
+              selected: selectedMarker,
+              interactive: activeTab === "buildings" && editTool === "shapes",
+              onSelect: setSelectedMarker,
+              onMove: (id, x, z) => setMarkers((all) => all.map((m) => (m.id === id ? { ...m, x, z } : m))),
+            }}
             onTarget={handleTarget}
             onTransform={syncFromMesh}
             frame={
@@ -810,7 +827,13 @@ export function ExploreStudioConfigurator({
                     color: frameOpts.color,
                     // The model's base rests on the frame's ledge / back panel.
                     position: [seat.x, seat.y - seatHeight(frameOpts) * MM, seat.z],
-                    text: frame.text ? { geometry: frame.text, color: frameOpts.labelColor } : null,
+                    texts: frame.texts,
+                    half: frame.half,
+                    onTextMove:
+                      activeTab === "frame"
+                        ? (id: string, u: number, v: number) =>
+                            patchFrame({ texts: frameOpts.texts.map((t) => (t.id === id ? { ...t, u, v } : t)) })
+                        : null,
                   }
                 : null
             }
@@ -819,6 +842,8 @@ export function ExploreStudioConfigurator({
           <div className="pointer-events-none absolute bottom-4 left-1/2 hidden -translate-x-1/2 rounded-full border border-cream/[0.12] bg-deep/60 px-[13px] py-[7px] font-mono text-[10px] uppercase tracking-[0.16em] text-cream/45 backdrop-blur-[6px] md:block">
             {editBuildings
               ? "Click a building · Shift-click for more · drag to move · "
+              : activeTab === "buildings" && editTool === "shapes"
+                ? "Drag a shape to move it · click the model to place · "
               : mode
                 ? "Drag the gizmo · "
                 : "Drag to orbit · "}
@@ -1153,6 +1178,35 @@ export function ExploreStudioConfigurator({
 
                 {/* Tab 2: Edit Buildings */}
                 {activeTab === "buildings" && (
+                  <div className="flex flex-col gap-4">
+                  <div className="grid grid-cols-2 gap-1 rounded-xl border border-cream/[0.14] p-1">
+                    {([
+                      ["buildings", "Buildings", <Building2 key="b" size={14} />],
+                      ["shapes", "Shapes & SVG", <Shapes key="s" size={14} />],
+                    ] as const).map(([k, label, icon]) => (
+                      <button
+                        key={k}
+                        type="button"
+                        aria-pressed={editTool === k}
+                        onClick={() => setEditTool(k)}
+                        className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-[12.5px] transition-colors ${
+                          editTool === k ? "seg-on font-medium" : "text-cream/60 hover:text-cream"
+                        }`}
+                      >
+                        {icon}
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  {editTool === "shapes" ? (
+                    <ShapesPanel
+                      markers={markers}
+                      selected={selectedMarker}
+                      onSelect={setSelectedMarker}
+                      onChange={setMarkers}
+                      modelSize={dims}
+                    />
+                  ) : (
                   <BuildingsPanel
                     editing={editBuildings}
                     onEditing={setEditing}
@@ -1171,6 +1225,8 @@ export function ExploreStudioConfigurator({
                     onRemove={removeSelected}
                     onRestoreRemoved={restoreRemoved}
                   />
+                  )}
+                  </div>
                 )}
 
                 {/* Tab 5: Filament Colors */}

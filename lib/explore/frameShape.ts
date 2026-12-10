@@ -197,8 +197,15 @@ export function shapedRings(outline: Pt[], border: number, step: number): Shaped
   set.add(Math.round(norm(-Math.PI / 2) * 1e7) / 1e7);
   set.add(Math.round((Math.PI / 2) * 1e7) / 1e7);
   const angles = [...set].sort((a, b) => a - b).filter((a, i, l) => i === 0 || a - l[i - 1] > 1e-6);
-  const down = angles.indexOf(Math.round(norm(-Math.PI / 2) * 1e7) / 1e7);
-  const up = angles.indexOf(Math.round((Math.PI / 2) * 1e7) / 1e7);
+  // The nearest ray, not an exact match: a corner a hair off vertical (any
+  // symmetric outline — a heart, a star) can stand in for the dropped duplicate.
+  const nearest = (t: number) => {
+    let best = 0;
+    for (let i = 1; i < angles.length; i++) if (Math.abs(angles[i] - t) < Math.abs(angles[best] - t)) best = i;
+    return best;
+  };
+  const down = nearest(norm(-Math.PI / 2));
+  const up = nearest(Math.PI / 2);
 
   const cache = new Map<number, THREE.Vector2[] | null>();
   const ring = (u: number) => {

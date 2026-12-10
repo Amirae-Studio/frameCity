@@ -29,6 +29,8 @@ import {
 } from "./buildingEditor";
 import { MINOR_ROAD_KINDS } from "@/lib/explore/roads";
 import type { ModelFile } from "@/app/studio/actions";
+import { FrameView, type SceneFrame } from "./FrameView";
+import { MarkerLayer, type MarkerEditor } from "./MarkerLayer";
 
 export type GizmoMode = "translate" | "rotate" | "scale";
 
@@ -44,14 +46,7 @@ export type BuildingEditor = {
 };
 // null hides the gizmo: size and placement are then set from the side panel.
 
-/** A printable frame shown around the model: geometry in mm, Z up, back at z = 0. */
-export type SceneFrame = {
-  geometry: THREE.BufferGeometry;
-  color: string;
-  position: [number, number, number];
-  /** Nameplate letters, a separate part in their own colour. */
-  text?: { geometry: THREE.BufferGeometry; color: string } | null;
-};
+export type { SceneFrame } from "./FrameView";
 
 function Bed({ w, d, light }: { w: number; d: number; light: boolean }) {
   // Grid every 20 mm, plus a brighter outer border.
@@ -195,6 +190,7 @@ function CityAssembly({
   mode,
   controls,
   buildings,
+  markers,
   onTarget,
   onTransform,
 }: {
@@ -202,6 +198,7 @@ function CityAssembly({
   mode: GizmoMode | null;
   controls: CityControls;
   buildings?: BuildingEditor;
+  markers?: MarkerEditor;
   onTarget: (o: THREE.Object3D | null) => void;
   onTransform: (o: THREE.Object3D) => void;
 }) {
@@ -813,6 +810,10 @@ function CityAssembly({
     };
   }, [editing, buildingLayers, groundAt, gl, camera, orbit, object]);
 
+  // Changes whenever the surface the shapes stand on does, to re-seat them.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const surfaceKey = useMemo(() => ({}), [controls, buildings?.edits]);
+
   return (
     <TransformTarget
       mode={mode}
@@ -826,6 +827,7 @@ function CityAssembly({
       >
         <primitive object={object} />
       </group>
+      {markers && <MarkerLayer editor={markers} surface={object} surfaceKey={surfaceKey} />}
     </TransformTarget>
   );
 }
@@ -906,11 +908,14 @@ export default function StudioScene({
   files,
   cityControls,
   buildings,
+  markers,
   onTarget,
   onTransform,
   frame,
 }: {
   frame?: SceneFrame | null;
+  /** The user's shapes on the model. */
+  markers?: MarkerEditor;
   buildings?: BuildingEditor;
   bedW: number;
   bedD: number;
@@ -944,19 +949,7 @@ export default function StudioScene({
 
       <Bed w={bedW} d={bedD} light={light} />
 
-      {frame && (
-        // Z-up millimetres → Y-up scene units; the top rail ends up at the back.
-        <group position={frame.position} rotation={[-Math.PI / 2, 0, 0]} scale={MM}>
-          <mesh geometry={frame.geometry} castShadow receiveShadow>
-            <meshStandardMaterial color={frame.color} roughness={0.55} metalness={0.05} />
-          </mesh>
-          {frame.text && (
-            <mesh geometry={frame.text.geometry} castShadow>
-              <meshStandardMaterial color={frame.text.color} roughness={0.5} metalness={0.05} />
-            </mesh>
-          )}
-        </group>
-      )}
+      {frame && <FrameView frame={frame} />}
 
       {/* One render path — no placeholder→model swap. */}
       {loading ? (
@@ -968,6 +961,7 @@ export default function StudioScene({
             files={files}
             mode={mode}
             controls={cityControls}
+            markers={markers}
             buildings={buildings}
             onTarget={onTarget}
             onTransform={onTransform}
