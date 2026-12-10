@@ -13,6 +13,10 @@ import {
   DEFAULT_LAYER_COLORS,
   fitScale,
   usableBed,
+  isDefaultEdit,
+  BUILDING_EDIT_DEFAULT,
+  type BuildingEdit,
+  type BuildingEdits,
   type CityControls,
 } from "@/lib/studio";
 import type { NavUser } from "@/lib/user";
@@ -26,7 +30,11 @@ import { ConnectStudioModal } from "@/components/ConnectStudioModal";
 import type { GizmoMode } from "./StudioScene";
 import { exportTo3MF, collectTransformedMeshes, type ExtraPlate } from "@/lib/3mfExporter";
 import Scrubber from "../ui/Scrubber";
-import { Building2, Frame, Palette, Road, Ruler, Shrub, SquareDimensions, TreePine } from "lucide-react";
+import { Building2, Frame, MousePointerClick, Palette, Road, Ruler, Shapes, Shrub, SquareDimensions, TreePine } from "lucide-react";
+import { BuildingsPanel } from "./BuildingsPanel";
+import type { BuildingEditor } from "./ExploreStudioScene";
+import { ShapesPanel } from "./ShapesPanel";
+import type { Marker } from "@/lib/markers";
 import { SizePanel, BED_MARGIN, type Dims, type SizeAxis } from "./SizePanel";
 import { FramePanel } from "./FramePanel";
 import { buildFrame, frameSTL, seatHeight, FRAME_DEFAULTS, type FrameBuild, type FrameOptions } from "@/lib/frame";
@@ -109,6 +117,96 @@ export function StudioConfigurator({
   // Picture frame for the model
   const [frameOn, setFrameOn] = useState(false);
   const [frameOpts, setFrameOpts] = useState<FrameOptions>(FRAME_DEFAULTS);
+
+  // Shapes on the model (Edit Buildings tab): hearts, stars, the user's SVGs.
+  const [markers, setMarkers] = useState<Marker[]>([]);
+  const [selectedMarker, setSelectedMarker] = useState<string | null>(null);
+  /** Edit Buildings has two tools: change single buildings, or place shapes. */
+  const [editTool, setEditTool] = useState<"buildings" | "shapes">("buildings");
+
+  /* Edit Buildings › Buildings: selection and per-building changes (see handmadeBuildings). */
+  const [editBuildings, setEditBuildings] = useState(false);
+  const [selectedBuildings, setSelectedBuildings] = useState<string[]>([]);
+  const [buildingEdits, setBuildingEdits] = useState<BuildingEdits>({});
+  const setEditing = (on: boolean) => {
+    if (!on) {
+      setEditBuildings(false);
+      setSelectedBuildings([]);
+      return;
+    }
+    setMode(null); // the size gizmo would fight the building drag
+    setEditBuildings(true);
+  };
+  /** Merges a change into every selected building; a building back at default drops out. */
+  const patchSelected = useCallback(
+    (patch: Partial<BuildingEdit>) =>
+      setBuildingEdits((all) => {
+        const next = { ...all };
+        for (const id of selectedBuildings) {
+          const e = { ...BUILDING_EDIT_DEFAULT, ...all[id], ...patch };
+          if (isDefaultEdit(e)) delete next[id];
+          else next[id] = e;
+        }
+        return next;
+      }),
+    [selectedBuildings]
+  );
+  const removeSelected = useCallback(() => {
+    if (!selectedBuildings.length) return;
+    patchSelected({ removed: true });
+    setSelectedBuildings([]);
+  }, [patchSelected, selectedBuildings]);
+  const restoreRemoved = useCallback(
+    () =>
+      setBuildingEdits((all) => {
+        const next = { ...all };
+        for (const [id, e] of Object.entries(all)) {
+          if (!e.removed) continue;
+          const back = { ...e, removed: false };
+          if (isDefaultEdit(back)) delete next[id];
+          else next[id] = back;
+        }
+        return next;
+      }),
+    []
+  );
+  // Delete / Backspace removes the selection while editing (not while typing in a field).
+  useEffect(() => {
+    if (!editBuildings) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Delete" && e.key !== "Backspace") return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      e.preventDefault();
+      removeSelected();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [editBuildings, removeSelected]);
+  const buildingEditor = useMemo<BuildingEditor>(
+    () => ({
+      editing: editBuildings,
+      selected: selectedBuildings,
+      edits: buildingEdits,
+      onPick: (id, how) =>
+        setSelectedBuildings((sel) => {
+          if (how === "clear" || !id) return sel.length ? [] : sel;
+          if (how === "replace") return [id];
+          return sel.includes(id) ? sel.filter((x) => x !== id) : [...sel, id];
+        }),
+      onMove: (offsets) =>
+        setBuildingEdits((all) => {
+          const next = { ...all };
+          for (const [id, o] of Object.entries(offsets)) {
+            const e = { ...BUILDING_EDIT_DEFAULT, ...all[id], ...o };
+            if (isDefaultEdit(e)) delete next[id];
+            else next[id] = e;
+          }
+          return next;
+        }),
+    }),
+    [editBuildings, selectedBuildings, buildingEdits]
+  );
   const [frame, setFrame] = useState<FrameBuild | null>(null);
   const [frameBusy, setFrameBusy] = useState(false);
   const [frameDownload, setFrameDownload] = useState<"stl" | "3mf" | null>(null);
@@ -124,8 +222,15 @@ export function StudioConfigurator({
   const [revitInfoModal, setRevitInfoModal] = useState(false);
 
   // Active dashboard tab state
-  type StudioTab = "size" | "frame" | "city" | "revit" | "colors";
+  type StudioTab = "size" | "frame" | "city" | "buildings" | "revit" | "colors";
   const [activeTab, setActiveTab] = useState<StudioTab | null>("city");
+  // Leaving Edit Buildings › Buildings ends editing (the selection outline shouldn't reach the export cover).
+  useEffect(() => {
+    if (activeTab !== "buildings" || editTool !== "buildings") {
+      setEditBuildings(false);
+      setSelectedBuildings([]);
+    }
+  }, [activeTab, editTool]);
 
   // Live "Manipulate city" controls
   const [cityCtl, setCityCtl] = useState<CityControls>(CITY_DEFAULTS);
@@ -184,7 +289,14 @@ export function StudioConfigurator({
     let cancelled = false;
     const sameModel = loadedKey.current === modelKey;
     loadedKey.current = modelKey;
-    if (!sameModel) setCityCtl({ ...CITY_DEFAULTS, ...initialControls });
+    if (!sameModel) {
+      setCityCtl({ ...CITY_DEFAULTS, ...initialControls });
+      setMarkers([]);
+      setSelectedMarker(null);
+      setBuildingEdits({});
+      setSelectedBuildings([]);
+      setEditBuildings(false);
+    }
 
     if (customFiles) {
       // Swap straight to the rebuilt layers — no empty flash in between.
@@ -322,7 +434,7 @@ export function StudioConfigurator({
       name: "Frame",
       geometry: f.geometry,
       color: frameOpts.color,
-      parts: f.text ? [{ name: "Frame text", geometry: f.text, color: frameOpts.labelColor }] : [],
+      parts: f.texts.map((t, i) => ({ name: f.texts.length > 1 ? `Frame text ${i + 1}` : "Frame text", geometry: t.geometry, color: t.color })),
       opening: frameOpts.back === "open" ? [f.size.opening.w - frameOpts.lip * 2, f.size.opening.d - frameOpts.lip * 2] : undefined,
     };
   }
@@ -337,7 +449,7 @@ export function StudioConfigurator({
     try {
       const blob =
         format === "stl"
-          ? await frameSTL(frame.text ? [frame.geometry, frame.text] : [frame.geometry])
+          ? await frameSTL([frame.geometry, ...frame.texts.map((t) => t.geometry)])
           : await exportTo3MF(new THREE.Group(), {
               printerId,
               frameOnly: framePlate(frame),
@@ -839,6 +951,14 @@ export function StudioConfigurator({
             loading={modelLoading}
             files={modelFiles}
             cityControls={cityCtl}
+            buildings={buildingEditor}
+            markers={{
+              items: markers,
+              selected: selectedMarker,
+              interactive: activeTab === "buildings" && editTool === "shapes",
+              onSelect: setSelectedMarker,
+              onMove: (id, x, z) => setMarkers((all) => all.map((m) => (m.id === id ? { ...m, x, z } : m))),
+            }}
             onTarget={handleTarget}
             onTransform={syncFromMesh}
             frame={
@@ -848,14 +968,27 @@ export function StudioConfigurator({
                     color: frameOpts.color,
                     // The model's base rests on the frame's ledge / back panel.
                     position: [seat.x, seat.y - seatHeight(frameOpts) * MM, seat.z],
-                    text: frame.text ? { geometry: frame.text, color: frameOpts.labelColor } : null,
+                    texts: frame.texts,
+                    half: frame.half,
+                    onTextMove:
+                      activeTab === "frame"
+                        ? (id: string, u: number, v: number) =>
+                            patchFrame({ texts: frameOpts.texts.map((t) => (t.id === id ? { ...t, u, v } : t)) })
+                        : null,
                   }
                 : null
             }
           />
 
           <div className="pointer-events-none absolute bottom-4 left-1/2 hidden -translate-x-1/2 rounded-full border border-cream/[0.12] bg-deep/60 px-[13px] py-[7px] font-mono text-[10px] uppercase tracking-[0.16em] text-cream/45 backdrop-blur-[6px] md:block">
-            {mode ? "Drag the gizmo · " : "Drag to orbit · "}scroll to zoom · right-drag to pan
+            {editBuildings
+              ? "Click a building · Shift-click for more · drag to move · "
+              : activeTab === "buildings" && editTool === "shapes"
+              ? "Drag a shape to move it · click the model to place · "
+              : mode
+                ? "Drag the gizmo · "
+                : "Drag to orbit · "}
+            scroll to zoom · right-drag to pan
           </div>
         </div>
 
@@ -867,6 +1000,7 @@ export function StudioConfigurator({
               { id: "city" as const, label: "Manipulate City", icon: <Building2  size={18} /> },
               
               
+              { id: "buildings" as const, label: "Edit Buildings", icon: <MousePointerClick size={18} /> },
               { id: "revit" as const, label: "Revit Base Frame", icon: <SquareDimensions  size={18} /> },
               ...(type !== "building" ? [{ id: "colors" as const, label: "Filament Colors", icon: <Palette  size={18} /> }] : []),
               { id: "size" as const, label: "Size & Printer", icon: <Ruler size={18} /> },
@@ -927,16 +1061,18 @@ export function StudioConfigurator({
                 <div className="mb-4 flex items-center justify-between border-b border-cream/[0.09] pb-3">
                   <div className="flex items-center gap-2">
                     <span className="font-mono text-[10px] font-bold text-[var(--accent)] uppercase tracking-wider">
-                      {activeTab === "size" && "04"}
-                      {activeTab === "frame" && "05"}
                       {activeTab === "city" && "01"}
-                      {activeTab === "revit" && "02"}
-                      {activeTab === "colors" && "03"}
+                      {activeTab === "buildings" && "02"}
+                      {activeTab === "revit" && "03"}
+                      {activeTab === "colors" && "04"}
+                      {activeTab === "size" && "05"}
+                      {activeTab === "frame" && "06"}
                     </span>
                     <h3 className="m-0 font-display text-[17px] font-medium capitalize text-cream">
                       {activeTab === "size" && "Size & Printer"}
                       {activeTab === "frame" && "Frame"}
                       {activeTab === "city" && "Manipulate City"}
+                      {activeTab === "buildings" && "Edit Buildings"}
                       {activeTab === "revit" && "Revit Base Frame"}
                       {activeTab === "colors" && "Filament Colors"}
                     </h3>
@@ -950,6 +1086,58 @@ export function StudioConfigurator({
                     ✕
                   </button>
                 </div>
+
+                {activeTab === "buildings" && (
+                  <div className="flex flex-col gap-4">
+                    <div className="grid grid-cols-2 gap-1 rounded-xl border border-cream/[0.14] p-1">
+                      {([
+                        ["buildings", "Buildings", <Building2 key="b" size={14} />],
+                        ["shapes", "Shapes & SVG", <Shapes key="s" size={14} />],
+                      ] as const).map(([k, label, icon]) => (
+                        <button
+                          key={k}
+                          type="button"
+                          aria-pressed={editTool === k}
+                          onClick={() => setEditTool(k)}
+                          className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-[12.5px] transition-colors ${
+                            editTool === k ? "seg-on font-medium" : "text-cream/60 hover:text-cream"
+                          }`}
+                        >
+                          {icon}
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    {editTool === "shapes" ? (
+                      <ShapesPanel
+                        markers={markers}
+                        selected={selectedMarker}
+                        onSelect={setSelectedMarker}
+                        onChange={setMarkers}
+                        modelSize={dims}
+                      />
+                    ) : (
+                      <BuildingsPanel
+                        editing={editBuildings}
+                        onEditing={setEditing}
+                        selected={selectedBuildings}
+                        edits={buildingEdits}
+                        onPatch={patchSelected}
+                        onClearSelection={() => setSelectedBuildings([])}
+                        onResetSelected={() =>
+                          setBuildingEdits((all) => {
+                            const next = { ...all };
+                            for (const id of selectedBuildings) delete next[id];
+                            return next;
+                          })
+                        }
+                        onResetAll={() => setBuildingEdits({})}
+                        onRemove={removeSelected}
+                        onRestoreRemoved={restoreRemoved}
+                      />
+                    )}
+                  </div>
+                )}
 
                 {activeTab === "frame" && (
                   <FramePanel
