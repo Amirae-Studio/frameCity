@@ -36,8 +36,8 @@ import type { BuildingEditor } from "./ExploreStudioScene";
 import { ShapesPanel } from "./ShapesPanel";
 import type { Marker } from "@/lib/markers";
 import { SizePanel, BED_MARGIN, type Dims, type SizeAxis } from "./SizePanel";
-import { FramePanel } from "./FramePanel";
-import { buildFrame, frameSTL, seatHeight, FRAME_DEFAULTS, type FrameBuild, type FrameOptions } from "@/lib/frame";
+import { ExploreFramePanel } from "./ExploreFramePanel";
+import { buildFrame, frameSTL, seatHeight, FRAME_DEFAULTS, type FrameBuild, type FrameOptions } from "@/lib/explore/frame";
 import SegmentedToggle from "../ui/Switch";
 import { TerrainModePicker, type TerrainChoice } from "@/components/explore/TerrainModePicker";
 
@@ -435,7 +435,7 @@ export function StudioConfigurator({
       geometry: f.geometry,
       color: frameOpts.color,
       parts: f.texts.map((t, i) => ({ name: f.texts.length > 1 ? `Frame text ${i + 1}` : "Frame text", geometry: t.geometry, color: t.color })),
-      opening: frameOpts.back === "open" ? [f.size.opening.w - frameOpts.lip * 2, f.size.opening.d - frameOpts.lip * 2] : undefined,
+      opening: f.size.window ? [f.size.window.w, f.size.window.d] : undefined,
     };
   }
 
@@ -1140,7 +1140,7 @@ export function StudioConfigurator({
                 )}
 
                 {activeTab === "frame" && (
-                  <FramePanel
+                  <ExploreFramePanel
                     enabled={frameOn}
                     onEnabled={setFrameOn}
                     opts={frameOpts}

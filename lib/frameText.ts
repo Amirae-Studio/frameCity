@@ -1,8 +1,8 @@
 // Frame texts: any number of lines of raised lettering on a picture frame's
 // face, each with its own words, font, size and colour, placed by the user.
 //
-// Shared by both frame builders (lib/frame.ts for the Studio's handmade
-// models, lib/explore/frame.ts for Explore World). A text is stored by where
+// Used by the frame builder (lib/explore/frame.ts), for the Studio's handmade
+// models and Explore World alike. A text is stored by where
 // the user put it — (u, v), a point as a fraction of the frame's half size —
 // and is snapped at build time to the middle of the rail nearest that point,
 // turned to run along it. So it stays on the frame as the size, border or
