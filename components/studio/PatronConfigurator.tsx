@@ -18,6 +18,7 @@ import { ThemeToggle } from "@/components/ThemeToggle";
 import { getPatronModelFiles } from "@/app/studio/actions";
 import type { ModelFile } from "@/app/studio/actions";
 import { exportTo3MF, collectTransformedMeshes } from "@/lib/3mfExporter";
+import { exportToOBJ } from "@/lib/objExporter";
 import type { GizmoMode } from "./StudioScene";
 
 const StudioScene = dynamic(() => import("./StudioScene"), {
@@ -34,7 +35,7 @@ const StudioScene = dynamic(() => import("./StudioScene"), {
   ),
 });
 
-type ExportFormat = "3mf" | "stl";
+type ExportFormat = "3mf" | "stl" | "obj";
 type Triple = [number, number, number];
 type Transform = { pos: Triple; rot: Triple; scl: Triple };
 
@@ -140,6 +141,17 @@ export function PatronConfigurator({
         a.click();
         URL.revokeObjectURL(url);
         setDownloadNotice("3MF file ready!");
+      } else if (format === "obj") {
+        const entries = collectTransformedMeshes(mesh);
+        const blob = exportToOBJ(entries);
+        entries.forEach((e) => e.geometry.dispose());
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `framecity-custom-${username}.obj`;
+        a.click();
+        URL.revokeObjectURL(url);
+        setDownloadNotice("OBJ file ready!");
       } else {
         const { STLExporter } = await import(
           "three/examples/jsm/exporters/STLExporter.js"
@@ -469,6 +481,16 @@ export function PatronConfigurator({
                       <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-cream/30 border-t-cream" />
                     ) : null}
                     Download STL
+                  </button>
+                  <button
+                    onClick={() => downloadModel("obj")}
+                    disabled={!!exportingAs || modelLoading || !hasFiles}
+                    className="flex w-full items-center justify-center gap-2 rounded-full border border-cream/20 py-3 font-mono text-[12px] font-bold uppercase tracking-[0.14em] text-cream/80 transition-all hover:border-cream/40 hover:text-cream active:scale-[0.98] disabled:opacity-40 cursor-pointer"
+                  >
+                    {exportingAs === "obj" ? (
+                      <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-cream/30 border-t-cream" />
+                    ) : null}
+                    Download OBJ
                   </button>
                 </div>
               </motion.aside>

@@ -32,6 +32,7 @@ import { ConnectStudioModal } from "@/components/ConnectStudioModal";
 import type { BuildingEditor, GizmoMode } from "./ExploreStudioScene";
 import { BuildingsPanel } from "./BuildingsPanel";
 import { exportTo3MF, collectTransformedMeshes, type ExtraPlate } from "@/lib/3mfExporter";
+import { exportToOBJ } from "@/lib/objExporter";
 import Scrubber from "../ui/Scrubber";
 import { Building2, Eye, EyeOff, Frame, MousePointerClick, Palette, Road, Ruler, Shapes, Shrub, TreePine } from "lucide-react";
 import { ShapesPanel } from "./ShapesPanel";
@@ -64,7 +65,7 @@ function ScenePlaceholder() {
   );
 }
 
-type ExportFormat = "3mf" | "stl";
+type ExportFormat = "3mf" | "stl" | "obj";
 
 /** World-space bounds of everything visible under `root` — what will print. */
 function measureVisible(root: THREE.Object3D, refresh: boolean): THREE.Box3 {
@@ -136,7 +137,7 @@ export function ExploreStudioConfigurator({
   const [editTool, setEditTool] = useState<"buildings" | "shapes">("buildings");
   const [frame, setFrame] = useState<FrameBuild | null>(null);
   const [frameBusy, setFrameBusy] = useState(false);
-  const [frameDownload, setFrameDownload] = useState<"stl" | "3mf" | null>(null);
+  const [frameDownload, setFrameDownload] = useState<ExportFormat | null>(null);
   const patchFrame = useCallback((p: Partial<FrameOptions>) => setFrameOpts((o) => ({ ...o, ...p })), []);
 
   // Download quota & export states
@@ -508,7 +509,7 @@ export function ExploreStudioConfigurator({
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  async function downloadFrame(format: "stl" | "3mf") {
+  async function downloadFrame(format: ExportFormat) {
     if (!hasAccess) {
       setBackerCrowdfundModalOpen(true);
       return;
@@ -521,7 +522,9 @@ export function ExploreStudioConfigurator({
       const blob =
         format === "stl"
           ? await frameSTL(geoms)
-          : await exportTo3MF(new THREE.Group(), { printerId, frameOnly: framePlate(frame) });
+          : format === "obj"
+            ? exportToOBJ([framePlate(frame), ...(framePlate(frame).parts ?? [])])
+            : await exportTo3MF(new THREE.Group(), { printerId, frameOnly: framePlate(frame) });
       saveLocally(blob, `${fileBase}-frame.${format}`);
       setDownloadNotice(`Frame ${format.toUpperCase()} ready — ${size}.`);
     } catch (err) {
@@ -532,7 +535,7 @@ export function ExploreStudioConfigurator({
     }
   }
 
-  // Either format is available at any point. Colours are a property of the
+  // Every format is available at any point. Colours are a property of the
   // model, not a precondition for 3MF — with them off it just exports in one
   // colour.
   async function downloadModel(format: ExportFormat) {
@@ -584,6 +587,12 @@ export function ExploreStudioConfigurator({
             : " — single color. Turn on Filament Colors for a multi-color file") +
           (withFrame ? ". Frame is on plate 2." : ".");
         setDownloadNotice(`Download recorded! 3MF file ready${colorNote}${quotaNote}`);
+      } else if (format === "obj") {
+        const entries = collectTransformedMeshes(mesh);
+        const blob = exportToOBJ(entries);
+        entries.forEach((e) => e.geometry.dispose());
+        saveLocally(blob, `${fileBase}.obj`);
+        setDownloadNotice(`Download recorded! OBJ file ready.${quotaNote}`);
       } else {
         const entries = collectTransformedMeshes(mesh);
         if (entries.length === 0) throw new Error("No visible meshes found to export.");
@@ -698,7 +707,7 @@ export function ExploreStudioConfigurator({
               <span className="hidden sm:inline">Back</span>
             </Link>
           )}
-          <div className="min-w-0 overflow-hidden">
+          <div className="hidden min-w-0 min-[480px]:max-sm:block md:block overflow-hidden">
             <div className="whitespace-nowrap text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--accent-text)]">
               The Studio
             </div>
@@ -730,7 +739,7 @@ export function ExploreStudioConfigurator({
                   {user.initial}
                 </span>
               )}
-              <span className="hidden max-w-[90px] truncate text-[12.5px] text-cream/75 transition-colors group-hover:text-cream sm:inline">
+              <span className="hidden max-w-[90px] truncate text-[12.5px] text-cream/75 transition-colors group-hover:text-cream md:inline">
                 {user.name}
               </span>
             </a>
@@ -762,10 +771,10 @@ export function ExploreStudioConfigurator({
             <button
               onClick={() => downloadModel("3mf")}
               disabled={exportingAs !== null}
-              className="group flex items-center gap-2 rounded-full btn-primary px-5 py-[10px] text-[13px] transition-transform duration-300 hover:scale-[1.03] disabled:opacity-50"
+              className="group flex items-center gap-2 rounded-full btn-primary px-3.5 py-[10px] sm:px-5 text-[13px] transition-transform duration-300 hover:scale-[1.03] disabled:opacity-50"
               title="Download as 3MF — keeps layers separate for multi-color printing"
             >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden>
+              <svg className="hidden sm:block" width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden>
                 <path
                   d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 19h16"
                   stroke="currentColor"
@@ -785,10 +794,18 @@ export function ExploreStudioConfigurator({
             <button
               onClick={() => downloadModel("stl")}
               disabled={exportingAs !== null}
-              className="rounded-full border border-cream/25 px-3.5 py-[9px] font-mono text-[11px] font-bold uppercase tracking-[0.12em] text-cream/70 transition-colors duration-200 hover:border-cream/45 hover:text-cream disabled:opacity-50"
+              className="rounded-full border border-cream/25 px-2.5 py-[9px] sm:px-3.5 font-mono text-[11px] font-bold uppercase tracking-[0.12em] text-cream/70 transition-colors duration-200 hover:border-cream/45 hover:text-cream disabled:opacity-50"
               title="Download as STL — a single merged mesh"
             >
               {exportingAs === "stl" ? "…" : "STL"}
+            </button>
+            <button
+              onClick={() => downloadModel("obj")}
+              disabled={exportingAs !== null}
+              className="rounded-full border border-cream/25 px-2.5 py-[9px] sm:px-3.5 font-mono text-[11px] font-bold uppercase tracking-[0.12em] text-cream/70 transition-colors duration-200 hover:border-cream/45 hover:text-cream disabled:opacity-50"
+              title="Download as OBJ — named parts with their colors, for 3D editing apps"
+            >
+              {exportingAs === "obj" ? "…" : "OBJ"}
             </button>
           </div>
         </div>

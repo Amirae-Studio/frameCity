@@ -103,8 +103,8 @@ export function ExploreFramePanel({
   printer: Printer;
   defaultLabel: string;
   onShrinkToFit: () => void;
-  onDownload: (format: "stl" | "3mf") => void;
-  downloading: "stl" | "3mf" | null;
+  onDownload: (format: "stl" | "3mf" | "obj") => void;
+  downloading: "stl" | "3mf" | "obj" | null;
 }) {
   const [more, setMore] = useState(false);
   /** Shown when an uploaded pattern can't be used. */
@@ -516,17 +516,18 @@ export function ExploreFramePanel({
           The main <strong className="font-medium text-cream">Download 3MF</strong> at the top already includes this
           frame (on plate 2). Or get the frame on its own:
         </p>
-        <div className="grid grid-cols-2 gap-2">
-          {(["3mf", "stl"] as const).map((f) => (
+        <div className="grid grid-cols-3 gap-2">
+          {(["3mf", "stl", "obj"] as const).map((f) => (
             <button
               key={f}
               type="button"
               disabled={busy || !size || downloading !== null}
               onClick={() => onDownload(f)}
+              aria-label={`Download frame only as ${f.toUpperCase()}`}
               className="flex items-center justify-center gap-1.5 rounded-full border border-cream/25 py-2 text-[12px] text-cream/75 transition-colors hover:border-cream/45 hover:text-cream disabled:opacity-40"
             >
               <Download size={12} />
-              {downloading === f ? "…" : `Frame only (${f.toUpperCase()})`}
+              {downloading === f ? "…" : f.toUpperCase()}
             </button>
           ))}
         </div>
